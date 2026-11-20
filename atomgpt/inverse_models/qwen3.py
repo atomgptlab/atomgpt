@@ -123,7 +123,7 @@ def Qwen3Attention_fast_forward(
     past_key_value = (K, V) if use_cache else None
 
     # Attention module
-    if not HAS_FLASH_ATTENTION and attention_mask is None:
+    if not HAS_FLASH_ATTENTION and HAS_XFORMERS and attention_mask is None:
         # Xformers memory efficient attention
         Q = Q.transpose(1, 2)
         K = K.transpose(1, 2)
@@ -187,8 +187,14 @@ def Qwen3Attention_fast_forward(
         Q, K, V = Q.contiguous(), K.contiguous(), V.contiguous()
         # Needs (batch_size, n_heads, seq_len, head_dim)
         # is_casual and attention_mask must not be both set!
+        # Without xformers/flash-attn, training reaches here with
+        # attention_mask=None, so the causal mask must be applied by SDPA.
         A = scaled_dot_product_attention(
-            Q, K, V, attn_mask=attention_mask, is_causal=False
+            Q,
+            K,
+            V,
+            attn_mask=attention_mask,
+            is_causal=attention_mask is None and q_len == kv_seq_len,
         )
         # Go back to (batch_size, seq_len, n_heads, head_dim)
         A = A.transpose(1, 2).contiguous()
