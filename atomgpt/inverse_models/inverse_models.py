@@ -11,13 +11,15 @@ from transformers import (
 )
 import torch
 from atomgpt.inverse_models.utils import (
-    gen_atoms,
+    gen_atoms_batch,
     text2atoms,
     get_crystal_string_t,
     get_figlet,
 )
 from trl import SFTTrainer, SFTConfig
 from peft import PeftModel
+from torch.nn.utils.rnn import pad_sequence
+from transformers.trainer_utils import get_last_checkpoint
 from datasets import load_dataset, load_from_disk
 from functools import partial
 from jarvis.core.atoms import Atoms
@@ -152,6 +154,16 @@ class TrainingPropConfig(BaseSettings):
     eval_steps: int = 2
     report_to: str = "none"
     tokenizer_class: Optional[str] = "none"
+    # Gradient checkpointing saves GPU memory but makes training about 25%
+    # slower. Turn it on only if training runs out of memory.
+    gradient_checkpointing: bool = False
+    # Put records of similar length in the same batch, so less padding is needed.
+    group_by_length: bool = True
+    # Number of test records generated together.
+    gen_batch_size: int = 8
+    # Continue from the last checkpoint in output_dir instead of starting over.
+    # Off by default: a checkpoint left by an older config would be reused.
+    resume_from_checkpoint: bool = False
 
 
 def get_input(config=None, chem="", val=10):
@@ -199,6 +211,7 @@ def make_alpaca_json(
     config=None,
 ):
     mem = []
+    jids = set(jids)  # a set makes each "in jids" test below instant
     print("config.prop", config.prop)
     for i in dataset:
         if i[config.prop] != "na" and i[config.id_tag] in jids:
@@ -257,6 +270,25 @@ def load_alpaca_dataset(path):
         ds[val_name].to_list() if val_name else [],
         ds["test"].to_list(),
     )
+
+
+def pad_batch(records, pad_token_id):
+    """Stack tokenized records into one training batch.
+
+    Records are padded on the right, only as far as the longest record in
+    this batch. The padding gets label -100, which the loss ignores.
+    """
+    token_ids = [record["input_ids"] for record in records]
+    input_ids = pad_sequence(
+        token_ids, batch_first=True, padding_value=pad_token_id
+    )
+    labels = pad_sequence(token_ids, batch_first=True, padding_value=-100)
+    attention_mask = (labels != -100).long()
+    return {
+        "input_ids": input_ids,
+        "attention_mask": attention_mask,
+        "labels": labels,
+    }
 
 
 def formatting_prompts_func(examples, alpaca_prompt, eos_token="</s>"):
@@ -342,71 +374,83 @@ def evaluate(
             ["id", "stage", "error", "detail", "raw_text_preview"]
         )
 
-        for i in tqdm(test_set, total=len(test_set)):
-            sample_id = i.get("id", "")
-            target_mat = None
-            target_err = None
-            try:
-                target_mat = text2atoms("\n" + i["output"])
-                ok, detail = _validate_atoms(target_mat)
-                if not ok:
-                    target_err = detail
-            except Exception as e:
-                target_err = f"text2atoms:{type(e).__name__}:{e}"
+        records = list(test_set)
+        for start in tqdm(range(0, len(records), config.gen_batch_size)):
+            batch = records[start : start + config.gen_batch_size]
 
-            if target_err:
-                miss_writer.writerow(
-                    [
-                        sample_id,
-                        "target",
-                        "invalid_target",
-                        target_err,
-                        (i.get("output", "")[:240]),
-                    ]
-                )
-                continue
-
-            gen_mat = None
-            gen_err = None
+            # Generate the structures for the whole batch in one go.
+            batch_err = None
             try:
-                gen_mat = gen_atoms(
-                    prompt=i["input"],
+                generated = gen_atoms_batch(
+                    prompts=[i["input"] for i in batch],
+                    # Prompt with each record's own instruction, as in training.
+                    instructions=[
+                        i.get("instruction", config.instruction) for i in batch
+                    ],
                     tokenizer=tokenizer,
                     model=model,
                     alpaca_prompt=config.alpaca_prompt,
-                    # Prompt with the record's own instruction, as in training.
-                    instruction=i.get("instruction", config.instruction),
                 )
+            except Exception as e:
+                generated = [None] * len(batch)
+                batch_err = f"gen_atoms:{type(e).__name__}:{e}"
+
+            # Check and write the records of the batch one by one.
+            for i, gen_mat in zip(batch, generated):
+                sample_id = i.get("id", "")
+                target_mat = None
+                target_err = None
+                try:
+                    target_mat = text2atoms("\n" + i["output"])
+                    ok, detail = _validate_atoms(target_mat)
+                    if not ok:
+                        target_err = detail
+                except Exception as e:
+                    target_err = f"text2atoms:{type(e).__name__}:{e}"
+
+                if target_err:
+                    miss_writer.writerow(
+                        [
+                            sample_id,
+                            "target",
+                            "invalid_target",
+                            target_err,
+                            (i.get("output", "")[:240]),
+                        ]
+                    )
+                    continue
+
                 ok, detail = _validate_atoms(gen_mat)
                 if not ok:
-                    gen_err = detail
-            except Exception as e:
-                gen_err = f"gen_atoms:{type(e).__name__}:{e}"
+                    miss_writer.writerow(
+                        [
+                            sample_id,
+                            "prediction",
+                            "invalid_prediction",
+                            batch_err or detail,
+                            "",
+                        ]
+                    )
+                    continue
 
-            if gen_err:
-                miss_writer.writerow(
-                    [sample_id, "prediction", "invalid_prediction", gen_err, ""]
-                )
-                continue
-
-            try:
-                ok_writer.writerow(
-                    [
-                        sample_id,
-                        _poscar_one_line(target_mat),
-                        _poscar_one_line(gen_mat),
-                    ]
-                )
-            except Exception as e:
-                miss_writer.writerow(
-                    [
-                        sample_id,
-                        "write",
-                        "write_failed",
-                        f"{type(e).__name__}:{e}",
-                        "",
-                    ]
-                )
+                try:
+                    ok_writer.writerow(
+                        [
+                            sample_id,
+                            _poscar_one_line(target_mat),
+                            _poscar_one_line(gen_mat),
+                        ]
+                    )
+                except Exception as e:
+                    miss_writer.writerow(
+                        [
+                            sample_id,
+                            "write",
+                            "write_failed",
+                            f"{type(e).__name__}:{e}",
+                            "",
+                        ]
+                    )
 
 
 def batch_evaluate(
@@ -603,6 +647,7 @@ def main(config_file=None):
         tokenized_eval.set_format(type="torch", columns=keep_cols)
 
         m_test = ds_alpaca["test"]
+        data_collator = None  # presharded records are already padded
 
     elif use_alpaca_dataset:
         # Ready-made alpaca records: nothing is built from id_prop.csv or
@@ -798,7 +843,7 @@ def main(config_file=None):
             lora_alpha=config.lora_alpha,
             lora_dropout=0,  # Supports any, but = 0 is optimized
             bias="none",  # Supports any, but = "none" is optimized
-            use_gradient_checkpointing=True,
+            use_gradient_checkpointing=config.gradient_checkpointing,
             random_state=3407,
             use_rslora=False,  # We support rank stabilized LoRA
             loftq_config=None,  # And LoftQ
@@ -835,18 +880,15 @@ def main(config_file=None):
         pad_id = tokenizer.pad_token_id
 
         def tokenize_function(batch):
-            enc = tokenizer(
+            # No padding here: pad_batch pads each batch as it is formed,
+            # so short records are not stretched to max_seq_length.
+            return tokenizer(
                 batch["text"],
-                padding="max_length",
                 truncation=True,
                 max_length=config.max_seq_length,
-                return_attention_mask=True,
             )
-            enc["labels"] = [
-                [(t if m == 1 else -100) for t, m in zip(ids, mask)]
-                for ids, mask in zip(enc["input_ids"], enc["attention_mask"])
-            ]
-            return enc
+
+        data_collator = partial(pad_batch, pad_token_id=pad_id)
     
         train_dataset = train_dataset.map(
             formatting_prompts_func_with_prompt,
@@ -879,8 +921,8 @@ def main(config_file=None):
             remove_columns=eval_dataset.column_names,
         )
 
-        tokenized_train.set_format(type="torch", columns=["input_ids", "attention_mask", "labels"])
-        tokenized_eval.set_format(type="torch", columns=["input_ids", "attention_mask", "labels"])
+        tokenized_train.set_format(type="torch", columns=["input_ids", "attention_mask"])
+        tokenized_eval.set_format(type="torch", columns=["input_ids", "attention_mask"])
 
     """
     trainer = SFTTrainer(
@@ -937,12 +979,15 @@ def main(config_file=None):
             eval_strategy=config.evaluation_strategy,
             eval_steps=config.eval_steps,
             report_to=config.report_to,
+            group_by_length=config.group_by_length,
     )
 
     trainer = SFTTrainer(
             model=model,
+            processing_class=tokenizer,
             train_dataset=tokenized_train,
             eval_dataset=tokenized_eval,
+            data_collator=data_collator,
             args=sft_args,
     )
 
@@ -958,7 +1003,11 @@ def main(config_file=None):
         #trainer.add_callback(callback)
     gpu_usage = PrintGPUUsageCallback()
     #trainer.add_callback(gpu_usage)
-    trainer_stats = trainer.train()
+    checkpoint = None
+    if config.resume_from_checkpoint:
+        checkpoint = get_last_checkpoint(config.output_dir)
+        print("Resuming from checkpoint:", checkpoint)
+    trainer_stats = trainer.train(resume_from_checkpoint=checkpoint)
     trainer.save_model(config.model_save_path)
     # model.save_pretrained(config.model_save_path)
 

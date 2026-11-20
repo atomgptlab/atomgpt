@@ -145,40 +145,16 @@ def gen_atoms(
     instruction="Below is a description of a material.",
     device="cuda",
 ):
-    inputs = tokenizer(
-        [
-            alpaca_prompt.format(
-                instruction,
-                prompt,  # input
-                "",  # output - leave this blank for generation!
-            )
-        ],
-        return_tensors="pt",
-    ).to(device)
-    # print("model",model)
-    # print("prompt",prompt)
-    # print("tokenizer",tokenizer)
-    # print("max_new_tokens",max_new_tokens)
-    # print("alpaca_prompt",alpaca_prompt)
-    # print("device",device)
-    # print("instruction",instruction)
-    outputs = model.generate(
-        **inputs,
+    """Generate the structure for one prompt (None if it cannot be parsed)."""
+    return gen_atoms_batch(
+        prompts=[prompt],
+        instructions=[instruction],
+        model=model,
+        tokenizer=tokenizer,
         max_new_tokens=max_new_tokens,
-        use_cache=True,
-        do_sample=False,
-    )
-    response = tokenizer.batch_decode(outputs, skip_special_tokens=True)[0]
-    # print("response", response)
-    response = response.split("# Output:")[1].split("</s>")[0].rstrip()
-    atoms = None
-    try:
-        atoms = text2atoms(response)
-    except Exception as exp:
-
-        print(exp)
-        pass
-    return atoms
+        alpaca_prompt=alpaca_prompt,
+        device=device,
+    )[0]
 
 
 def get_crystal_string_t(atoms):
@@ -206,45 +182,47 @@ def get_crystal_string_t(atoms):
 
 def gen_atoms_batch(
     prompts=[],
-    max_new_tokens=2048,
+    instructions=[],
     model=None,
     tokenizer=None,
+    max_new_tokens=1024,
     alpaca_prompt="",
+    device="cuda",
 ):
-    # Ensure CUDA is available for GPU usage
-    if not prompts:
-        raise ValueError("Prompts list cannot be empty.")
+    """Generate one structure per prompt, running all prompts through the model together.
 
-    # Tokenize all prompts at once
-    inputs = tokenizer(
-        [
-            alpaca_prompt.format(
-                "Below is a description of a material.",  # instruction
-                prompt,  # input prompt
-                "",  # leave blank for generation
-            )
-            for prompt in prompts
-        ],
-        return_tensors="pt",
-        padding=True,  # Pad inputs to the same length
-        truncation=True,  # Ensure long prompts are truncated
-    ).to("cuda")
-
-    # Generate outputs in batch
-    outputs = model.generate(
-        **inputs, max_new_tokens=max_new_tokens, use_cache=True
-    )
-
-    # Decode and convert the generated texts into atoms
-    responses = [
-        tokenizer.decode(output, skip_special_tokens=True)
-        .split("# Output:")[1]
-        .strip("</s>")
-        for output in outputs
+    Returns a list with one Atoms object per prompt, or None where the
+    generated text could not be parsed into a structure.
+    """
+    texts = [
+        # The output slot is left blank: that is what the model fills in.
+        alpaca_prompt.format(instruction, prompt, "")
+        for instruction, prompt in zip(instructions, prompts)
     ]
+    # Prompts differ in length. Padding goes on the left so that every prompt
+    # ends exactly where the generated text begins.
+    inputs = tokenizer(
+        texts,
+        return_tensors="pt",
+        padding=len(texts) > 1,
+        padding_side="left",
+    ).to(device)
+    outputs = model.generate(
+        **inputs,
+        max_new_tokens=max_new_tokens,
+        use_cache=True,
+        do_sample=False,
+    )
+    responses = tokenizer.batch_decode(outputs, skip_special_tokens=True)
 
-    # Convert each response to atoms
-    atoms_list = [text2atoms(response) for response in responses]
+    atoms_list = []
+    for response in responses:
+        try:
+            response = response.split("# Output:")[1].split("</s>")[0].rstrip()
+            atoms_list.append(text2atoms(response))
+        except Exception as exp:
+            print(exp)
+            atoms_list.append(None)
     return atoms_list
 
 
