@@ -90,6 +90,10 @@ class TrainingPropConfig(BaseSettings):
     """Training config defaults and validation."""
 
     id_prop_path: Optional[str] = "atomgpt/examples/inverse_model/id_prop.csv"
+    # Directory written by datasets.save_to_disk() that already holds alpaca
+    # records (see load_alpaca_dataset). When set, the records are used as
+    # they are and id_prop_path is ignored.
+    alpaca_dataset_path: Optional[str] = None
     prefix: str = "atomgpt_run"
     model_name: str = "knc6/atomgpt_mistral_tc_supercon"
     batch_size: int = 2
@@ -224,12 +228,43 @@ def make_alpaca_json(
     return mem
 
 
-def formatting_prompts_func(examples, alpaca_prompt):
+def load_alpaca_dataset(path):
+    """Read ready-made alpaca records from a datasets.save_to_disk() directory.
+
+    The dataset needs 'train' and 'test' splits, optionally a 'validation'
+    (or 'val') split, and 'instruction', 'input' and 'output' columns; an 'id'
+    column, if present, labels the rows of the test csv.
+
+    Returns (train, val, test) lists of records; val is empty when the dataset
+    has no validation split.
+    """
+    ds = load_from_disk(path)
+    if not hasattr(ds, "keys"):
+        raise ValueError(f"{path} is a single split, not a DatasetDict.")
+    missing = [s for s in ("train", "test") if s not in ds]
+    if missing:
+        raise ValueError(f"{path} has no {missing} split; found {list(ds.keys())}.")
+    val_name = next((s for s in ("validation", "val") if s in ds), None)
+    names = ["train", "test"] + ([val_name] if val_name else [])
+    for name in names:
+        absent = {"instruction", "input", "output"} - set(ds[name].column_names)
+        if absent:
+            raise ValueError(
+                f"{path} split '{name}' is missing columns {sorted(absent)}."
+            )
+    return (
+        ds["train"].to_list(),
+        ds[val_name].to_list() if val_name else [],
+        ds["test"].to_list(),
+    )
+
+
+def formatting_prompts_func(examples, alpaca_prompt, eos_token="</s>"):
     instructions = examples["instruction"]
     inputs = examples["input"]
     outputs = examples["output"]
     texts = []
-    EOS_TOKEN = "</s>"
+    EOS_TOKEN = eos_token
     for instruction, input, output in zip(instructions, inputs, outputs):
         # Must add EOS_TOKEN, otherwise your generation will go on forever!
         text = alpaca_prompt.format(instruction, input, output) + EOS_TOKEN
@@ -339,7 +374,8 @@ def evaluate(
                     tokenizer=tokenizer,
                     model=model,
                     alpaca_prompt=config.alpaca_prompt,
-                    instruction=config.instruction,
+                    # Prompt with the record's own instruction, as in training.
+                    instruction=i.get("instruction", config.instruction),
                 )
                 ok, detail = _validate_atoms(gen_mat)
                 if not ok:
@@ -494,14 +530,21 @@ def main(config_file=None):
     f.write(json.dumps(tmp, indent=4))
     f.close()
     id_prop_path = config.id_prop_path
-    run_path = os.path.dirname(id_prop_path)
+    use_alpaca_dataset = bool(config.alpaca_dataset_path)
+    if not use_alpaca_dataset and not id_prop_path:
+        raise ValueError("Set id_prop_path or alpaca_dataset_path in the config.")
+    run_path = os.path.dirname(id_prop_path) if id_prop_path else ""
     num_train = config.num_train
     num_test = config.num_test
     # model_name = config.model_name
     callback_samples = config.callback_samples
     # loss_function = config.loss_function
     # id_prop_path = os.path.join(run_path, id_prop_path)
-    preshard_root = _detect_presharded_root(id_prop_path, config)
+    preshard_root = (
+        None
+        if use_alpaca_dataset
+        else _detect_presharded_root(id_prop_path, config)
+    )
     use_presharded = preshard_root is not None
 
     if use_presharded:
@@ -561,6 +604,40 @@ def main(config_file=None):
 
         m_test = ds_alpaca["test"]
 
+    elif use_alpaca_dataset:
+        # Ready-made alpaca records: nothing is built from id_prop.csv or
+        # structure files. The records are copied to output_dir under the
+        # usual names so the run keeps a record of the data it used and the
+        # rest of the pipeline is the same as for records built below.
+        print("Using alpaca dataset:", config.alpaca_dataset_path)
+        m_train, m_val, m_test = load_alpaca_dataset(config.alpaca_dataset_path)
+        val_ids = [i.get("id", "") for i in m_val]
+        print("num_train", len(m_train))
+        print("num_test", len(m_test))
+        print("num_val", len(m_val))
+        for label, n_cfg, n in (
+            ("num_train", num_train, len(m_train)),
+            ("num_test", num_test, len(m_test)),
+        ):
+            if n_cfg and n_cfg != n:
+                raise ValueError(
+                    f"config {label}={n_cfg}, but {config.alpaca_dataset_path}"
+                    f" has {n} records in that split."
+                )
+        alpaca_prop_train_filename = os.path.join(
+            config.output_dir, "alpaca_prop_train.json"
+        )
+        alpaca_prop_val_filename = os.path.join(
+            config.output_dir, "alpaca_prop_val.json"
+        )
+        alpaca_prop_test_filename = os.path.join(
+            config.output_dir, "alpaca_prop_test.json"
+        )
+        dumpjson(data=m_train, filename=alpaca_prop_train_filename)
+        dumpjson(data=m_val, filename=alpaca_prop_val_filename)
+        dumpjson(data=m_test, filename=alpaca_prop_test_filename)
+        print("Sample:\n", m_train[0])
+
     else:
         with open(id_prop_path, "r") as f:
             reader = csv.reader(f)
@@ -588,7 +665,10 @@ def main(config_file=None):
             # tmp = [float(j) for j in i[1:]]
             # print("tmp", tmp)
             if len(tmp) == 1:
-                tmp = str(float(tmp[0]))
+                try:
+                    tmp = str(float(tmp[0]))
+                except ValueError:
+                    tmp = str(tmp[0])
             else:
                 tmp = config.separator.join(map(str, tmp))
 
@@ -745,7 +825,9 @@ def main(config_file=None):
         )
 
         formatting_prompts_func_with_prompt = partial(
-            formatting_prompts_func, alpaca_prompt=config.alpaca_prompt
+            formatting_prompts_func,
+            alpaca_prompt=config.alpaca_prompt,
+            eos_token=EOS_TOKEN or "</s>",
         )
     
         if tokenizer.pad_token is None:
@@ -761,8 +843,8 @@ def main(config_file=None):
                 return_attention_mask=True,
             )
             enc["labels"] = [
-                [(-100 if t == pad_id else t) for t in ids]
-                for ids in enc["input_ids"]
+                [(t if m == 1 else -100) for t, m in zip(ids, mask)]
+                for ids, mask in zip(enc["input_ids"], enc["attention_mask"])
             ]
             return enc
     

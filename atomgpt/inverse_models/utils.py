@@ -163,11 +163,14 @@ def gen_atoms(
     # print("device",device)
     # print("instruction",instruction)
     outputs = model.generate(
-        **inputs, max_new_tokens=max_new_tokens, use_cache=True
+        **inputs,
+        max_new_tokens=max_new_tokens,
+        use_cache=True,
+        do_sample=False,
     )
-    response = tokenizer.batch_decode(outputs)[0]
+    response = tokenizer.batch_decode(outputs, skip_special_tokens=True)[0]
     # print("response", response)
-    response = response.split("# Output:")[1].strip("</s>")
+    response = response.split("# Output:")[1].split("</s>")[0].rstrip()
     atoms = None
     try:
         atoms = text2atoms(response)
