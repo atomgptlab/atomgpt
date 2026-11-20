@@ -163,6 +163,13 @@ Example to train models from id_prop.csv with POSCAR files and PNG files only
 ```
 python inverse_models/inverse_vision.py --root_dir  examples/inverse_model_vision
 ```
+
+All training settings can also be given in a config file, as for the text models
+(keys: `TrainingVisionConfig` in `inverse_vision.py`); the options above override it:
+
+```
+python atomgpt/inverse_models/inverse_vision.py --config_name atomgpt/examples/inverse_model_vision/config.json
+```
 More detailed examples/case-studies would be added here soon.
 
 <a name="notebooks"></a>

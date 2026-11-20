@@ -33,6 +33,9 @@ from jarvis.core.atoms import Atoms
 import numpy as np
 from jarvis.core.lattice import Lattice
 import sys
+import pprint
+from typing import List, Literal, Optional
+from pydantic_settings import BaseSettings
 
 is_bf16_supported = torch.cuda.is_bf16_supported
 
@@ -40,19 +43,26 @@ parser = argparse.ArgumentParser(
     description="Atomistic Generative Pre-trained Transformer."
 )
 parser.add_argument(
+    "--config_name",
+    default=None,
+    help="Name of the config file (keys: see TrainingVisionConfig)",
+)
+# The options below predate the config file. Each one, when given, overrides
+# the corresponding config value.
+parser.add_argument(
     "--model_name",
-    default="knc6/microscopy_gpt_llama3.2_vision_11b",
+    default=None,
     help="Name of the model",
 )
 parser.add_argument(
     "--dataset",
-    default="dft_2d",
+    default=None,
     help="Name of the dataset"
     + "from https://pages.nist.gov/jarvis/databases/",
 )
 parser.add_argument(
     "--id_tag",
-    default="jid",
+    default=None,
     help="ID tag",
 )
 
@@ -63,7 +73,7 @@ parser.add_argument(
 )
 parser.add_argument(
     "--output_folder",
-    default="formula_based",
+    default=None,
     help="Chemical information format",
 )
 
@@ -72,6 +82,55 @@ parser.add_argument(
     default=None,
     help="Max. no. of samples, None=all",
 )
+
+
+class TrainingVisionConfig(BaseSettings):
+    """Vision training config defaults and validation."""
+
+    # Data: STEM images are simulated for the JARVIS databases in `datasets`,
+    # unless root_dir names a folder holding an id_prop.csv (POSCAR file name,
+    # image file name per row) together with those files.
+    datasets: List[str] = ["dft_2d"]
+    id_tag: str = "jid"
+    root_dir: Optional[str] = None
+    max_samples: Optional[int] = None
+    train_ratio: float = 0.9
+    # Folder the simulated images and their train/test json files go to.
+    output_folder: str = "formula_based"
+    # Checkpoints, a copy of this config and test_predictions1.json go here.
+    # None: <output_folder>_<datasets>_<model_name>
+    output_dir: Optional[str] = None
+    # Where to save the trained adapter. None: only checkpoints are kept.
+    model_save_path: Optional[str] = None
+    model_name: str = "knc6/microscopy_gpt_llama3.2_vision_11b"
+    load_in_4bit: bool = True
+    lora_rank: int = 8
+    lora_alpha: int = 8
+    finetune_vision_layers: bool = False
+    finetune_language_layers: bool = True
+    finetune_attention_modules: bool = False
+    finetune_mlp_modules: bool = True
+    num_epochs: int = 5
+    per_device_train_batch_size: int = 2
+    gradient_accumulation_steps: int = 4
+    warmup_steps: int = 5
+    learning_rate: float = 2e-4
+    weight_decay: float = 0.01
+    optim: str = "paged_adamw_8bit"
+    lr_scheduler_type: str = "linear"
+    seed_val: int = 3407
+    logging_steps: int = 1
+    save_strategy: Literal["epoch", "steps", "no"] = "steps"
+    save_steps: int = 100
+    report_to: str = "none"
+    dataset_num_proc: int = 4
+    max_seq_length: int = 1248
+    # Longest generation, for the test set and the training monitor.
+    max_new_tokens: int = 1554
+    # The training monitor generates for one of the first `callback_samples`
+    # test samples every `print_frequency` steps; 0 samples turns it off.
+    callback_samples: int = 1
+    print_frequency: int = 1
 
 
 def text2atoms(response):
@@ -117,7 +176,9 @@ class EnhancedTrainingMonitor(TrainerCallback):
         eval_dataset=None,
         print_frequency=50,
         generate_text_frequency=500,
+        max_new_tokens=1554,
     ):
+        self.max_new_tokens = max_new_tokens
         self.tokenizer = tokenizer
         self.eval_dataset = eval_dataset
         self.print_frequency = print_frequency
@@ -216,7 +277,7 @@ class EnhancedTrainingMonitor(TrainerCallback):
                 del inputs["token_type_ids"]
 
             outputs = model.generate(
-                **inputs, max_new_tokens=1554, use_cache=True
+                **inputs, max_new_tokens=self.max_new_tokens, use_cache=True
             )
             response = self.tokenizer.batch_decode(outputs)[
                 0
@@ -231,23 +292,30 @@ class EnhancedTrainingMonitor(TrainerCallback):
             # print("----------------------------")
 
 
-def get_model(model_name="unsloth/Pixtral-12B-2409"):
+def get_model(model_name=None, config=None):
+    """Load a vision model and add LoRA adapters as set in config
+    (a TrainingVisionConfig; its defaults if None). model_name, when given,
+    is loaded instead of config.model_name."""
+    if config is None:
+        config = TrainingVisionConfig()
+    if model_name is None:
+        model_name = config.model_name
 
     model, tokenizer = FastVisionModel.from_pretrained(
         model_name,
-        load_in_4bit=True,  # Use 4bit to reduce memory use. False for 16bit LoRA.
+        load_in_4bit=config.load_in_4bit,  # Use 4bit to reduce memory use. False for 16bit LoRA.
         use_gradient_checkpointing="unsloth",  # True or "unsloth" for long context
     )
     try:
         model = FastVisionModel.get_peft_model(
             model,
-            # We do NOT finetune vision & attention layers since Pixtral uses more memory!
-            finetune_vision_layers=False,  # False if not finetuning vision layers
-            finetune_language_layers=True,  # False if not finetuning language layers
-            finetune_attention_modules=False,  # False if not finetuning attention layers
-            finetune_mlp_modules=True,  # False if not finetuning MLP layers
-            r=8,  # The larger, the higher the accuracy, but might overfit
-            lora_alpha=8,  # Recommended alpha == r at least
+            # By default we do NOT finetune vision & attention layers since Pixtral uses more memory!
+            finetune_vision_layers=config.finetune_vision_layers,
+            finetune_language_layers=config.finetune_language_layers,
+            finetune_attention_modules=config.finetune_attention_modules,
+            finetune_mlp_modules=config.finetune_mlp_modules,
+            r=config.lora_rank,  # The larger, the higher the accuracy, but might overfit
+            lora_alpha=config.lora_alpha,  # Recommended alpha == r at least
             lora_dropout=0,
             bias="none",
             random_state=3407,
@@ -263,7 +331,11 @@ def get_model(model_name="unsloth/Pixtral-12B-2409"):
 
 
 def evaluate_and_save(
-    model, tokenizer, test_dataset, output_path="test_predictions.json"
+    model,
+    tokenizer,
+    test_dataset,
+    output_path="test_predictions.json",
+    max_new_tokens=1554,
 ):
     results = []
     model.eval()
@@ -305,7 +377,9 @@ def evaluate_and_save(
                 del inputs["token_type_ids"]
 
             with torch.no_grad():
-                outputs = model.generate(**inputs, max_new_tokens=1554)
+                outputs = model.generate(
+                    **inputs, max_new_tokens=max_new_tokens
+                )
 
             generated = tokenizer.batch_decode(outputs)[0]
 
@@ -339,72 +413,83 @@ def evaluate_and_save(
     print(f"\n✅ Evaluation complete. Results saved to: {output_path}")
 
 
-def run(
-    datasets=["dft_2d"],
-    id_tag="jid",
-    model_name="unsloth/Llama-3.2-11B-Vision-Instruct",
-    output_folder="formula_based",
-    root_dir=None,
-    max_samples=None,
-    train_ratio=0.9,
-):
-    if root_dir is None:
-        # def run(datasets=["dft_3d", "dft_2d"], model_name="unsloth/Pixtral-12B-2409"):
-        train_datasets = []
-        test_datasets = []
-        for i in datasets:
-            train_dataset, test_dataset = generate_dataset(
+def train(config):
+    """Fine-tune a vision model as set in config (a TrainingVisionConfig),
+    then generate structures for the test samples."""
+    if not torch.cuda.is_available():
+        raise ValueError("Currently model training is possible with GPU only.")
+    pprint.pprint(config.dict())
+    output_dir = config.output_dir
+    if output_dir is None:
+        output_dir = (
+            config.output_folder
+            + "_"
+            + "_".join(config.datasets)
+            + "_"
+            + config.model_name
+        )
+    os.makedirs(output_dir, exist_ok=True)
+    f = open(os.path.join(output_dir, "config.json"), "w")
+    f.write(json.dumps(config.dict(), indent=4))
+    f.close()
+
+    if config.root_dir is None:
+        # e.g. datasets=["dft_3d", "dft_2d"]
+        train_dataset = []
+        test_dataset = []
+        for i in config.datasets:
+            train_i, test_i = generate_dataset(
                 dataset_name=i,
-                output_folder=output_folder,
-                id_tag=id_tag,
-                max_samples=max_samples,
+                output_folder=config.output_folder,
+                id_tag=config.id_tag,
+                max_samples=config.max_samples,
+                train_ratio=config.train_ratio,
             )
-            train_datasets.extend(train_dataset)
-            test_datasets.extend(test_dataset)
+            train_dataset.extend(train_i)
+            test_dataset.extend(test_i)
     else:
         dataset = generate_dataset_from_csv(
-            root_dir=root_dir, text_extra="", miller_index=""
+            root_dir=config.root_dir, text_extra="", miller_index=""
         )
-        num_train_dataset = int(len(dataset) * train_ratio)
+        num_train_dataset = int(len(dataset) * config.train_ratio)
         train_dataset = dataset[0:num_train_dataset]
         test_dataset = dataset[num_train_dataset:]
-    # model, tokenizer = get_model(model_name=model_name)
-    model, tokenizer = get_model(model_name=model_name)
+    print("num_train", len(train_dataset))
+    print("num_test", len(test_dataset))
+    model, tokenizer = get_model(config=config)
     # train_dataset = Dataset.from_list(train_dataset)
 
     FastVisionModel.for_training(model)  # Enable for training!
-    output_dir = output_folder + "_" + "_".join(datasets) + "_" + model_name
     trainer = SFTTrainer(
         model=model,
         tokenizer=tokenizer,
         data_collator=AtomGPTVisionDataCollator(model, tokenizer),  # Must use!
         train_dataset=train_dataset,
         args=SFTConfig(
-            per_device_train_batch_size=2,  # Reduce to 1 to make Pixtral fit!
-            gradient_accumulation_steps=4,
-            warmup_steps=5,
-            # save_strategy="epoch",
-            # save_steps=1,
+            per_device_train_batch_size=config.per_device_train_batch_size,  # Reduce to 1 to make Pixtral fit!
+            gradient_accumulation_steps=config.gradient_accumulation_steps,
+            warmup_steps=config.warmup_steps,
+            save_strategy=config.save_strategy,
+            save_steps=config.save_steps,
             # max_steps = 30,
-            num_train_epochs=5,  # Set this instead of max_steps for full training runs
-            learning_rate=2e-4,
+            num_train_epochs=config.num_epochs,  # Set this instead of max_steps for full training runs
+            learning_rate=config.learning_rate,
             fp16=not is_bf16_supported(),
             bf16=is_bf16_supported(),
-            logging_steps=1,
-            save_steps=100,
+            logging_steps=config.logging_steps,
             # optim="adamw_torch_fused",
-            optim="paged_adamw_8bit",
-            weight_decay=0.01,
-            lr_scheduler_type="linear",
-            seed=3407,
+            optim=config.optim,
+            weight_decay=config.weight_decay,
+            lr_scheduler_type=config.lr_scheduler_type,
+            seed=config.seed_val,
             output_dir=output_dir,
-            report_to="none",  # For Weights and Biases
+            report_to=config.report_to,  # For Weights and Biases
             # You MUST put the below items for vision finetuning:
             remove_unused_columns=False,
             dataset_text_field="",
             dataset_kwargs={"skip_prepare_dataset": True},
-            dataset_num_proc=4,
-            max_seq_length=1248,
+            dataset_num_proc=config.dataset_num_proc,
+            max_seq_length=config.max_seq_length,
         ),
     )
 
@@ -417,25 +502,29 @@ def run(
     print(f"GPU = {gpu_stats.name}. Max memory = {max_memory} GB.")
     print(f"{start_gpu_memory} GB of memory reserved.")
 
-    # """
-    callback = EnhancedTrainingMonitor(
-        eval_dataset=test_dataset[0:1],
-        # some_tokenized_dataset=tokenized_eval,
-        tokenizer=tokenizer,
-        print_frequency=1,
-        # max_length=1048,
-        # callback_samples=2,
-    )
-    trainer.add_callback(callback)
+    if config.callback_samples > 0:
+        callback = EnhancedTrainingMonitor(
+            eval_dataset=test_dataset[0 : config.callback_samples],
+            # some_tokenized_dataset=tokenized_eval,
+            tokenizer=tokenizer,
+            print_frequency=config.print_frequency,
+            max_new_tokens=config.max_new_tokens,
+            # max_length=1048,
+            # callback_samples=2,
+        )
+        trainer.add_callback(callback)
     gpu_usage = PrintGPUUsageCallback()
     trainer.add_callback(gpu_usage)
 
     trainer_stats = trainer.train()
+    if config.model_save_path:
+        trainer.save_model(config.model_save_path)
     evaluate_and_save(
         model,
         tokenizer,
-        test_datasets,
+        test_dataset,
         output_path=f"{output_dir}/test_predictions1.json",
+        max_new_tokens=config.max_new_tokens,
     )
 
     # print([i[id_tag] for i in test_dataset][0:10])
@@ -445,25 +534,54 @@ def run(
     # db_inference(d=d)
 
 
-if __name__ == "__main__":
-    # run(model_name="formula_output_dir_dft_2d_unsloth/Llama-3.2-11B-Vision-Instruct/checkpoint-620")
-    args = parser.parse_args(sys.argv[1:])
-    max_samples = None
-    if args.max_samples is not None:
-        max_samples = int(args.max_samples)
-    run(
-        model_name=args.model_name,
-        datasets=[args.dataset],
-        id_tag=args.id_tag,
-        output_folder=args.output_folder,
-        max_samples=max_samples,
-        root_dir=args.root_dir,
+def run(
+    datasets=["dft_2d"],
+    id_tag="jid",
+    model_name="unsloth/Llama-3.2-11B-Vision-Instruct",
+    output_folder="formula_based",
+    root_dir=None,
+    max_samples=None,
+    train_ratio=0.9,
+):
+    """Train from keyword arguments, everything else at its config default.
+    Kept for existing callers; main() and train() take a full config."""
+    train(
+        TrainingVisionConfig(
+            datasets=datasets,
+            id_tag=id_tag,
+            model_name=model_name,
+            output_folder=output_folder,
+            root_dir=root_dir,
+            max_samples=max_samples,
+            train_ratio=train_ratio,
+        )
     )
 
-    # run(
-    #    model_name="knc6/microscopy_gpt_llama3.2_vision_11b",
-    #    datasets=["dft_2d"],
-    #    # model_name="unsloth/Llama-3.2-11B-Vision-Instruct", datasets=["dft_2d"]
-    # )
-    # d = loadjson(os.path.join("formula_based", "dft_2d_test_dataset.json"))
-    # db_inference(d=d,model_path="formula_output_dir_dft_3d_dft_2d_unsloth/Pixtral-12B-2409/checkpoint-1240",output_folder="formula_based")
+
+def main(config_file=None):
+    """Train from a json config file (keys: see TrainingVisionConfig).
+
+    Without config_file the command line is read: --config_name, plus the
+    older options, which override the config file's values."""
+    config = {}
+    args = None
+    if config_file is None:
+        args = parser.parse_args(sys.argv[1:])
+        config_file = args.config_name
+    if config_file is not None:
+        print("config_file", config_file)
+        config = loadjson(config_file)
+    if args is not None:
+        for key in ["model_name", "id_tag", "root_dir", "output_folder"]:
+            if getattr(args, key) is not None:
+                config[key] = getattr(args, key)
+        if args.dataset is not None:
+            config["datasets"] = [args.dataset]
+        if args.max_samples is not None:
+            config["max_samples"] = int(args.max_samples)
+    train(TrainingVisionConfig(**config))
+
+
+if __name__ == "__main__":
+    # python inverse_vision.py --config_name config.json
+    main()
