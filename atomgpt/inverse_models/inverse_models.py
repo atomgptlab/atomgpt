@@ -167,6 +167,9 @@ class TrainingPropConfig(BaseSettings):
     group_by_length: bool = True
     # Number of test records generated together.
     gen_batch_size: int = 8
+    # The split whose structures are generated and written to csv_out after
+    # training. The hyperparameter search uses "validation".
+    eval_split: Literal["test", "validation"] = "test"
     # Continue from the last checkpoint in output_dir instead of starting over.
     # Off by default: a checkpoint left by an older config would be reused.
     resume_from_checkpoint: bool = False
@@ -653,6 +656,7 @@ def main(config_file=None):
         tokenized_eval.set_format(type="torch", columns=keep_cols)
 
         m_test = ds_alpaca["test"]
+        m_val = ds_alpaca.get("validation", [])
         data_collator = None  # presharded records are already padded
 
     elif use_alpaca_dataset:
@@ -1012,7 +1016,7 @@ def main(config_file=None):
     # t1a = time.time()
     t3 = time.time()
     evaluate(
-        test_set=m_test,
+        test_set=m_val if config.eval_split == "validation" else m_test,
         model=model,
         tokenizer=tokenizer,
         csv_out=config.csv_out,

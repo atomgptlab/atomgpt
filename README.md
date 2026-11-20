@@ -87,6 +87,14 @@ python atomgpt/inverse_models/inverse_models.py --config_name atomgpt/examples/i
 
 or use `atomgpt_inverse_train` global executable.
 
+To search for good training settings (learning rate, warmup, ...) with Optuna:
+
+```
+python -m atomgpt.inverse_models.hyperparameter_search --config_name config.json --hp_config atomgpt/examples/inverse_model/hp_search_config.json
+```
+
+Each trial is one training run, scored by the ccRMSD ([atombench](https://github.com/atomgptlab/atombench)) of the structures generated for validation records; the test split is not used. The search needs `optuna` and `atombench` installed. See the top of `atomgpt/inverse_models/hyperparameter_search.py` for the files it writes.
+
 For inference:
 
 ```
