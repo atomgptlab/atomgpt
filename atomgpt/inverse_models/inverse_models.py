@@ -103,7 +103,6 @@ class TrainingPropConfig(BaseSettings):
     logging_steps: int = 1
     dataset_num_proc: int = 2
     seed_val: int = 3407
-    learning_rate: float = 2e-4
     per_device_train_batch_size: int = 2
     gradient_accumulation_steps: int = 4
     num_train: Optional[int] = None
@@ -116,7 +115,6 @@ class TrainingPropConfig(BaseSettings):
     loss_type: str = "default"
     optim: str = "adamw_8bit"
     id_tag: str = "id"
-    lr_scheduler_type: str = "linear"
     separator: str = ","
     prop: str = "Tc_supercon"
     output_dir: str = "outputs"
@@ -146,8 +144,16 @@ class TrainingPropConfig(BaseSettings):
     hp_cfg_path: Optional[str] = "hp_search_config.json"
     per_device_train_batch_size: int = 2
     gradient_accumulation_steps: int = 4
-    warmup_steps: int = 3
-    warmup_ratio: float = 0.0
+    # Learning rate schedule. The rate climbs from 0 to learning_rate during
+    # the warmup, then falls back to 0 over the rest of training: large steps
+    # early on, fine steps towards the end.
+    learning_rate: float = 2e-4
+    # Shape of the fall after the warmup: "linear", "cosine", ...
+    lr_scheduler_type: str = "linear"
+    # The warmup lasts this fraction of all training steps ...
+    warmup_ratio: float = 0.05
+    # ... unless warmup_steps is above 0, which gives its length in steps.
+    warmup_steps: int = 0
     logging_steps: int = 10
     per_device_eval_batch_size: int = 2
     evaluation_strategy: Literal["epoch", "steps", "no"] = "steps"
@@ -924,50 +930,16 @@ def main(config_file=None):
         tokenized_train.set_format(type="torch", columns=["input_ids", "attention_mask"])
         tokenized_eval.set_format(type="torch", columns=["input_ids", "attention_mask"])
 
-    """
-    trainer = SFTTrainer(
-        # trainer = CustomSFTTrainer(
-        model=model,
-        tokenizer=tokenizer,
-        train_dataset=tokenized_train,
-        eval_dataset=tokenized_eval,
-        # train_dataset=dataset,
-        dataset_text_field="text",
-        max_seq_length=config.max_seq_length,
-        dataset_num_proc=config.dataset_num_proc,
-        # loss_type=config.loss_type,
-        packing=False,  # Can make training 5x faster for short sequences.
-        args=TrainingArguments(
-            per_device_train_batch_size=config.per_device_train_batch_size,
-            gradient_accumulation_steps=config.gradient_accumulation_steps,
-            warmup_steps=5,
-            overwrite_output_dir=True,
-            save_strategy=config.save_strategy,
-            save_steps=config.save_steps,
-            # max_steps = 60,
-            learning_rate=config.learning_rate,
-            fp16=not torch.cuda.is_bf16_supported(),
-            bf16=torch.cuda.is_bf16_supported(),
-            logging_steps=config.logging_steps,
-            optim=config.optim,
-            weight_decay=0.01,
-            lr_scheduler_type=config.lr_scheduler_type,  # "linear",
-            seed=config.seed_val,
-            output_dir=config.output_dir,
-            num_train_epochs=config.num_epochs,
-            report_to="none",
-        ),
-    )
-    """
-
     sft_args = SFTConfig(
             max_seq_length=config.max_seq_length,
             per_device_train_batch_size=config.per_device_train_batch_size,
             per_device_eval_batch_size=config.per_device_eval_batch_size,
             gradient_accumulation_steps=config.gradient_accumulation_steps,
+            learning_rate=config.learning_rate,
+            lr_scheduler_type=config.lr_scheduler_type,
+            warmup_ratio=config.warmup_ratio,
             warmup_steps=config.warmup_steps,
             overwrite_output_dir=True,
-            warmup_ratio=config.warmup_ratio,
             # max_steps=60,
             logging_steps=config.logging_steps,
             output_dir=config.output_dir,
