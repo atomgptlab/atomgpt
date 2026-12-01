@@ -26,5 +26,12 @@
     "instruction": "Below is a description of a superconductor material.",
     "alpaca_prompt": "### Instruction:\n{}\n### Input:\n{}\n### Output:\n{}",
     "output_prompt": " Generate atomic structure description with lattice lengths, angles, coordinates and atom types.",
-    "hp_cfg_path": "hp_search_config.json"
+    "hp_cfg_path": "hp_search_config.json",
+    "early_stopping": false,
+    "early_stopping_patience": 3,
+    "early_stopping_min_delta": 0.0,
+    "early_stopping_strategy": "epoch",
+    "early_stopping_steps": 500,
+    "early_stopping_num_val": null,
+    "early_stopping_min_valid_fraction": 0.8
 }

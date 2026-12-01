@@ -95,6 +95,20 @@ python -m atomgpt.inverse_models.hyperparameter_search --config_name config.json
 
 Each trial is one training run, scored by the ccRMSD ([atombench](https://github.com/atomgptlab/atombench)) of the structures generated for validation records; the test split is not used. The search needs `optuna` and `atombench` installed. See the top of `atomgpt/inverse_models/hyperparameter_search.py` for the files it writes.
 
+To stop training when the model stops getting better, set `"early_stopping": true` in the config. During training, structures are generated for the validation records and scored with ccRMSD ([atombench](https://github.com/atomgptlab/atombench), which must be installed). Training stops after `early_stopping_patience` checks in a row without improvement, and the saved model and the final csv come from the best check, not the last one. The dataset needs validation records: a `validation` split, or `val_ratio` above 0 for a dataset built from `id_prop_path`.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `early_stopping` | `false` | Switches early stopping on. |
+| `early_stopping_patience` | `3` | Checks in a row without improvement before training stops. |
+| `early_stopping_min_delta` | `0.0` | A check is an improvement only if its ccRMSD is lower than the best so far by more than this. |
+| `early_stopping_strategy` | `"epoch"` | A check runs at the end of every `"epoch"`, or every `early_stopping_steps` `"steps"`. The final state is always checked too. |
+| `early_stopping_steps` | `500` | Steps between checks, for the `"steps"` strategy. |
+| `early_stopping_num_val` | `null` | Number of validation records scored at each check; `null` means all. Fewer is faster. |
+| `early_stopping_min_valid_fraction` | `0.8` | A check with a smaller share of readable structures is skipped: it cannot be the best and uses up no patience. |
+
+With the `"epoch"` strategy, `num_epochs` has to be larger than the patience for training to stop early. The checks are written to `early_stopping/` in `output_dir`: the structures of each check, the best model, and `state.json` with every score. A run continued with `resume_from_checkpoint` carries on from that file.
+
 For inference:
 
 ```

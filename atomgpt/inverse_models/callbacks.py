@@ -8,7 +8,17 @@ import torch
 from atomgpt.inverse_models.utils import (
     text2atoms,
 )
+import json
+import math
+import os
+import random
 import subprocess
+
+import pandas as pd
+from peft.utils import load_peft_weights, set_peft_model_state_dict
+
+# Length of the AMD vectors that ccRMSD compares (atombench's default).
+AMD_K = 100
 
 
 class ExampleTrainerCallbackNew(TrainerCallback):
@@ -225,3 +235,203 @@ class ExampleTrainerCallback(TrainerCallback):
                     print(f"🔸 Predicted:\n{predicted_answer}")
                 except Exception:
                     pass
+
+
+def load_ccrmsd_function():
+    """Return the function from atombench that computes ccRMSD."""
+    try:
+        from atombench.cli import _compute_ccrmse
+    except ImportError as error:
+        raise ImportError(
+            "Early stopping scores the validation structures with atombench "
+            "(https://github.com/atomgptlab/atombench). Install it, or add its "
+            "folder to PYTHONPATH."
+        ) from error
+    return _compute_ccrmse
+
+
+class CcrmsdEarlyStopping(TrainerCallback):
+    """Stop training when the validation ccRMSD stops improving.
+
+    At each check, structures are generated for the validation records and
+    scored with ccRMSD from atombench (lower is better). The model of the
+    best check is saved. Training stops when early_stopping_patience checks
+    in a row have brought no improvement.
+
+    A check runs at the end of every epoch, or every early_stopping_steps
+    steps, and once more when training ends.
+
+    Everything is written to output_dir/early_stopping:
+
+        step_0000500.csv   the structures generated at that step
+        best_model/        the model of the best check so far
+        state.json         the best score, the patience count and every check
+    """
+
+    def __init__(self, config, records, tokenizer, generate):
+        """
+        Args:
+            config: the training config (TrainingPropConfig).
+            records: the validation records.
+            generate: function(records, model, tokenizer, csv_out, config)
+                that writes the structures generated for records to csv_out.
+        """
+        super().__init__()
+        self.config = config
+        self.tokenizer = tokenizer
+        self.generate = generate
+
+        # The same records are scored at every check, so that the scores of
+        # different checks can be compared.
+        records = list(records)
+        num_val = config.early_stopping_num_val
+        if num_val is not None and num_val < len(records):
+            records = random.Random(config.seed_val).sample(records, num_val)
+        self.records = records
+
+        self.folder = os.path.join(config.output_dir, "early_stopping")
+        self.best_model_dir = os.path.join(self.folder, "best_model")
+        self.state_file = os.path.join(self.folder, "state.json")
+        os.makedirs(self.folder, exist_ok=True)
+
+        self.best_ccrmsd = None
+        self.best_step = None
+        self.checks_without_improvement = 0
+        self.checks = []  # one entry per check, in order
+
+        # A run that continues from a checkpoint also continues its count.
+        if config.resume_from_checkpoint and os.path.exists(self.state_file):
+            self.load_state()
+
+    def on_step_end(self, args, state, control, model=None, **kwargs):
+        every = self.config.early_stopping_steps
+        if (
+            self.config.early_stopping_strategy == "steps"
+            and state.global_step % every == 0
+        ):
+            self.check(model, state, control)
+
+    def on_epoch_end(self, args, state, control, model=None, **kwargs):
+        if self.config.early_stopping_strategy == "epoch":
+            self.check(model, state, control)
+
+    def on_train_end(self, args, state, control, model=None, **kwargs):
+        # The final state is scored too, so that it can be the best one.
+        self.check(model, state, control)
+
+    def check(self, model, state, control):
+        """Score the model as it is now; stop training if out of patience."""
+        step = state.global_step
+        # A step is checked only once. This matters when training ends on a
+        # step that was just checked, and after continuing from a checkpoint.
+        if self.checks and step <= self.checks[-1]["step"]:
+            return
+
+        csv_out = os.path.join(self.folder, f"step_{step:07d}.csv")
+        self.generate(self.records, model, self.tokenizer, csv_out, self.config)
+        predictions = pd.read_csv(csv_out)
+        valid_fraction = len(predictions) / len(self.records)
+
+        # ccRMSD only counts structures that could be read. A check with too
+        # few of them could score well on those few, so it gets no score.
+        ccrmsd = None
+        if valid_fraction >= self.config.early_stopping_min_valid_fraction:
+            compute_ccrmsd = load_ccrmsd_function()
+            value, n_scored = compute_ccrmsd(predictions, AMD_K)
+            if math.isfinite(value):
+                ccrmsd = value
+
+        result = self.record_check(step, ccrmsd, valid_fraction)
+        if result == "improved":
+            model.save_pretrained(self.best_model_dir)
+        self.save_state()
+
+        print(f"Early stopping check at step {step}:")
+        print(f"  valid structures: {valid_fraction:.0%}")
+        if result == "skipped":
+            print("  too few valid structures to score; this check is skipped")
+        else:
+            print(f"  validation ccRMSD: {ccrmsd:.4f} ({result})")
+            print(f"  best so far: {self.best_ccrmsd:.4f} at step {self.best_step}")
+            print(
+                f"  checks without improvement: {self.checks_without_improvement}"
+                f" of {self.config.early_stopping_patience}"
+            )
+
+        if self.out_of_patience():
+            print("Early stopping: out of patience, training stops here.")
+            control.should_training_stop = True
+
+    def record_check(self, step, ccrmsd, valid_fraction=None):
+        """Update the best score and the patience count after one check.
+
+        ccrmsd is None for a check that could not be scored. Such a check is
+        skipped: it cannot be the best and does not use up any patience.
+
+        Returns "improved", "no improvement" or "skipped".
+        """
+        if ccrmsd is None:
+            result = "skipped"
+        elif (
+            self.best_ccrmsd is None
+            or ccrmsd < self.best_ccrmsd - self.config.early_stopping_min_delta
+        ):
+            result = "improved"
+            self.best_ccrmsd = ccrmsd
+            self.best_step = step
+            self.checks_without_improvement = 0
+        else:
+            result = "no improvement"
+            self.checks_without_improvement += 1
+
+        self.checks.append(
+            {
+                "step": step,
+                "valid_fraction": valid_fraction,
+                "ccrmsd": ccrmsd,
+                "result": result,
+            }
+        )
+        return result
+
+    def out_of_patience(self):
+        patience = self.config.early_stopping_patience
+        return self.checks_without_improvement >= patience
+
+    def save_state(self):
+        state = {
+            "best_ccrmsd": self.best_ccrmsd,
+            "best_step": self.best_step,
+            "checks_without_improvement": self.checks_without_improvement,
+            "checks": self.checks,
+        }
+        with open(self.state_file, "w") as f:
+            json.dump(state, f, indent=4)
+
+    def load_state(self):
+        with open(self.state_file) as f:
+            state = json.load(f)
+        self.best_ccrmsd = state["best_ccrmsd"]
+        self.best_step = state["best_step"]
+        self.checks_without_improvement = state["checks_without_improvement"]
+        self.checks = state["checks"]
+        print("Early stopping: continuing from", self.state_file)
+
+    def load_best_model(self, model):
+        """Put the weights of the best check back into the model."""
+        if self.best_step is None:
+            print(
+                "Early stopping: no check could be scored, so the final "
+                "model is the last state of training."
+            )
+            return
+        print(
+            f"Early stopping: the final model is the one from step "
+            f"{self.best_step} (validation ccRMSD {self.best_ccrmsd:.4f})."
+        )
+        if self.best_step == self.checks[-1]["step"]:
+            return  # the model already is in its best state
+        weights = load_peft_weights(self.best_model_dir)
+        set_peft_model_state_dict(
+            model, weights, adapter_name=model.active_adapter
+        )

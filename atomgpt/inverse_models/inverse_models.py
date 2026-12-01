@@ -5,6 +5,8 @@ from atomgpt.inverse_models.loader import FastLanguageModel
 from atomgpt.inverse_models.callbacks import (
     PrintGPUUsageCallback,
     ExampleTrainerCallback,
+    CcrmsdEarlyStopping,
+    load_ccrmsd_function,
 )
 from transformers import (
     TrainingArguments,
@@ -173,6 +175,27 @@ class TrainingPropConfig(BaseSettings):
     # Continue from the last checkpoint in output_dir instead of starting over.
     # Off by default: a checkpoint left by an older config would be reused.
     resume_from_checkpoint: bool = False
+    # Early stopping. During training, structures are generated for the
+    # validation records and scored with ccRMSD (needs atombench). Training
+    # stops when the score has stopped improving, and the model that is saved
+    # is the one from the best check. The dataset needs validation records.
+    early_stopping: bool = False
+    # Training stops after this many checks in a row without improvement.
+    early_stopping_patience: int = 3
+    # A check is an improvement only if its ccRMSD is lower than the best so
+    # far by more than this amount. 0.0 means any drop counts.
+    early_stopping_min_delta: float = 0.0
+    # When a check runs: at the end of every epoch, or every
+    # early_stopping_steps training steps.
+    early_stopping_strategy: Literal["epoch", "steps"] = "epoch"
+    early_stopping_steps: int = 500
+    # Number of validation records scored at each check. None means all of
+    # them. A check generates a structure for each one, so fewer is faster.
+    early_stopping_num_val: Optional[int] = None
+    # ccRMSD only counts structures that could be read. A check with a
+    # smaller share of readable structures than this is skipped: it cannot be
+    # the best check and it does not count as a check without improvement.
+    early_stopping_min_valid_fraction: float = 0.8
 
 
 def get_input(config=None, chem="", val=10):
@@ -460,6 +483,21 @@ def evaluate(
                             "",
                         ]
                     )
+
+
+def generate_during_training(records, model, tokenizer, csv_out, config):
+    """Run evaluate() part-way through training, then carry on training."""
+    FastLanguageModel.for_inference(model)
+    evaluate(
+        test_set=records,
+        model=model,
+        tokenizer=tokenizer,
+        csv_out=csv_out,
+        config=config,
+    )
+    FastLanguageModel.for_training(
+        model, use_gradient_checkpointing=config.gradient_checkpointing
+    )
 
 
 def batch_evaluate(
@@ -826,6 +864,16 @@ def main(config_file=None):
             print(alpaca_prop_test_filename, "exists")
             m_test = loadjson(alpaca_prop_test_filename)
 
+    if config.early_stopping:
+        # Checked here so that a problem shows before the model is loaded.
+        if len(m_val) == 0:
+            raise ValueError(
+                "early_stopping needs validation records, and there are none. "
+                "Give the dataset a 'validation' split, or set val_ratio "
+                "above 0 for a dataset built from id_prop_path."
+            )
+        load_ccrmsd_function()
+
     # 4bit pre quantized models we support for 4x faster downloading + no OOMs.
     model, tokenizer = FastLanguageModel.from_pretrained(
         model_name=config.model_name,  # Choose ANY! eg teknium/OpenHermes-2.5-Mistral-7B
@@ -979,11 +1027,22 @@ def main(config_file=None):
         #trainer.add_callback(callback)
     gpu_usage = PrintGPUUsageCallback()
     #trainer.add_callback(gpu_usage)
+    if config.early_stopping:
+        early_stopping = CcrmsdEarlyStopping(
+            config=config,
+            records=m_val,
+            tokenizer=tokenizer,
+            generate=generate_during_training,
+        )
+        trainer.add_callback(early_stopping)
     checkpoint = None
     if config.resume_from_checkpoint:
         checkpoint = get_last_checkpoint(config.output_dir)
         print("Resuming from checkpoint:", checkpoint)
     trainer_stats = trainer.train(resume_from_checkpoint=checkpoint)
+    if config.early_stopping:
+        # Training ends some checks after the best one. Go back to the best.
+        early_stopping.load_best_model(trainer.model)
     trainer.save_model(config.model_save_path)
     # model.save_pretrained(config.model_save_path)
 
