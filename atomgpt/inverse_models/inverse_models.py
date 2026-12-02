@@ -142,7 +142,7 @@ class TrainingPropConfig(BaseSettings):
     output_prompt: str = (
         " Generate atomic structure description with lattice lengths, angles, coordinates and atom types."
     )
-    # num_val: Optional[int] = 2
+    num_val: Optional[int] = None
     hp_cfg_path: Optional[str] = "hp_search_config.json"
     per_device_train_batch_size: int = 2
     gradient_accumulation_steps: int = 4
@@ -196,6 +196,7 @@ class TrainingPropConfig(BaseSettings):
     # smaller share of readable structures than this is skipped: it cannot be
     # the best check and it does not count as a check without improvement.
     early_stopping_min_valid_fraction: float = 0.8
+    trust_remote_code: bool = False
 
 
 def get_input(config=None, chem="", val=10):
@@ -349,7 +350,10 @@ def load_model(path="", config=None):
         max_seq_length=config.max_seq_length,
         dtype=config.dtype,
         load_in_4bit=config.load_in_4bit,
+        trust_remote_code=getattr(config, "trust_remote_code", False),
     )
+    if hasattr(tokenizer, "tokenizer"):
+        tokenizer = tokenizer.tokenizer
     FastLanguageModel.for_inference(model)
     return model, tokenizer, config
 
@@ -880,24 +884,27 @@ def main(config_file=None):
         max_seq_length=config.max_seq_length,
         dtype=config.dtype,
         load_in_4bit=config.load_in_4bit,
+        trust_remote_code=config.trust_remote_code,
         # token = "hf_...", # use one if using gated models like meta-llama/Llama-2-7b-hf
     )
+    # Multimodal models (e.g. Gemma 3 4B+) return a Processor, not a tokenizer.
+    # Extract the text tokenizer for text-only training.
+    if hasattr(tokenizer, "tokenizer"):
+        tokenizer = tokenizer.tokenizer
     if not isinstance(model, PeftModel):
         # import sys
         print("Not Peft model")
         # sys.exit()
+        desired_targets = [
+            "q_proj", "k_proj", "v_proj", "o_proj",
+            "gate_proj", "up_proj", "down_proj",
+        ]
+        model_module_names = {n.split(".")[-1] for n, _ in model.named_modules()}
+        lora_targets = [t for t in desired_targets if t in model_module_names]
         model = FastLanguageModel.get_peft_model(
             model,
             r=config.lora_rank,  # Choose any number > 0 ! Suggested 8, 16, 32, 64, 128
-            target_modules=[
-                "q_proj",
-                "k_proj",
-                "v_proj",
-                "o_proj",
-                "gate_proj",
-                "up_proj",
-                "down_proj",
-            ],
+            target_modules=lora_targets,
             lora_alpha=config.lora_alpha,
             lora_dropout=0,  # Supports any, but = 0 is optimized
             bias="none",  # Supports any, but = "none" is optimized
