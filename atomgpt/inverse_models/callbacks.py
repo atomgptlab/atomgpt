@@ -14,6 +14,7 @@ import os
 import random
 import subprocess
 import time
+from datetime import datetime
 
 import pandas as pd
 from peft.utils import load_peft_weights, set_peft_model_state_dict
@@ -238,6 +239,15 @@ class ExampleTrainerCallback(TrainerCallback):
                     pass
 
 
+def date_time(seconds):
+    """Turn a time.time() value into the local date and time with UTC offset.
+
+    Example: 2026-12-02T10:31:07-05:00
+    """
+    local = datetime.fromtimestamp(seconds).astimezone()
+    return local.isoformat(timespec="seconds")
+
+
 def load_ccrmsd_function():
     """Return the function from atombench that computes ccRMSD."""
     try:
@@ -346,7 +356,8 @@ class CcrmsdEarlyStopping(TrainerCallback):
         t_check_end = time.time()
         result = self.record_check(
             step, ccrmsd, valid_fraction,
-            check_seconds=t_check_end - t_check_start,
+            check_start=t_check_start,
+            check_stop=t_check_end,
         )
         if result == "improved":
             model.save_pretrained(self.best_model_dir)
@@ -369,11 +380,15 @@ class CcrmsdEarlyStopping(TrainerCallback):
             control.should_training_stop = True
 
     def record_check(self, step, ccrmsd, valid_fraction=None,
-                     check_seconds=None):
+                     check_start=None, check_stop=None):
         """Update the best score and the patience count after one check.
 
         ccrmsd is None for a check that could not be scored. Such a check is
         skipped: it cannot be the best and does not use up any patience.
+
+        check_start and check_stop are the time.time() values from when the
+        check began and ended. They are stored with the check as date-times,
+        together with the seconds between them.
 
         Returns "improved", "no improvement" or "skipped".
         """
@@ -397,8 +412,10 @@ class CcrmsdEarlyStopping(TrainerCallback):
             "ccrmsd": ccrmsd,
             "result": result,
         }
-        if check_seconds is not None:
-            entry["check_seconds"] = round(check_seconds, 2)
+        if check_start is not None and check_stop is not None:
+            entry["check_start"] = date_time(check_start)
+            entry["check_stop"] = date_time(check_stop)
+            entry["check_seconds"] = round(check_stop - check_start, 2)
         self.checks.append(entry)
         return result
 

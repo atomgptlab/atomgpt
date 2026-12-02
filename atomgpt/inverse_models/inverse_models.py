@@ -6,6 +6,7 @@ from atomgpt.inverse_models.callbacks import (
     PrintGPUUsageCallback,
     ExampleTrainerCallback,
     CcrmsdEarlyStopping,
+    date_time,
     load_ccrmsd_function,
 )
 from transformers import (
@@ -1121,8 +1122,13 @@ def main(config_file=None):
     print("Time taken:", train_seconds)
     print("Eval time taken:", inference_seconds)
 
+    # Every duration is stored with the date-times it started and stopped at.
     timing = {
+        "train_start": date_time(t1),
+        "train_stop": date_time(t2),
         "train_seconds": round(train_seconds, 2),
+        "inference_start": date_time(t3),
+        "inference_stop": date_time(t4),
         "inference_seconds": round(inference_seconds, 2),
     }
     es_state_file = os.path.join(config.output_dir, "early_stopping", "state.json")
@@ -1130,6 +1136,18 @@ def main(config_file=None):
         with open(es_state_file) as f:
             es_state = json.load(f)
         timing["validation_seconds"] = es_state.get("total_validation_seconds", 0)
+        # validation_seconds is a total over many checks, so the checks are
+        # listed one by one. A check from before date-times were stored has
+        # only its seconds.
+        timing["validation_checks"] = [
+            {
+                "step": check["step"],
+                "check_start": check.get("check_start"),
+                "check_stop": check.get("check_stop"),
+                "check_seconds": check.get("check_seconds"),
+            }
+            for check in es_state.get("checks", [])
+        ]
     timing_path = os.path.join(cfg_dir, "timing.json")
     with open(timing_path, "w") as f:
         json.dump(timing, f, indent=4)
