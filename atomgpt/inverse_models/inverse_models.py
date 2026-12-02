@@ -389,12 +389,22 @@ def _misses_path(csv_out, config):
     return fname
 
 
+def longest_output_tokens(records, tokenizer):
+    """Return the number of tokens in the longest output among the records."""
+    outputs = [i["output"] for i in records]
+    if not outputs:
+        return 0
+    token_ids = tokenizer(outputs, add_special_tokens=False)["input_ids"]
+    return max(len(ids) for ids in token_ids)
+
+
 def evaluate(
     test_set=[],
     model="",
     tokenizer="",
     csv_out="out.csv",
     config="",
+    max_new_tokens=1024,
 ):
     print("Testing\n", len(test_set))
     os.makedirs(os.path.dirname(os.path.abspath(csv_out)), exist_ok=True)
@@ -425,6 +435,7 @@ def evaluate(
                     ],
                     tokenizer=tokenizer,
                     model=model,
+                    max_new_tokens=max_new_tokens,
                     alpaca_prompt=config.alpaca_prompt,
                 )
             except Exception as e:
@@ -489,7 +500,9 @@ def evaluate(
                     )
 
 
-def generate_during_training(records, model, tokenizer, csv_out, config):
+def generate_during_training(
+    records, model, tokenizer, csv_out, config, max_new_tokens=1024
+):
     """Run evaluate() part-way through training, then carry on training."""
     FastLanguageModel.for_inference(model)
     evaluate(
@@ -498,6 +511,7 @@ def generate_during_training(records, model, tokenizer, csv_out, config):
         tokenizer=tokenizer,
         csv_out=csv_out,
         config=config,
+        max_new_tokens=max_new_tokens,
     )
     FastLanguageModel.for_training(
         model, use_gradient_checkpointing=config.gradient_checkpointing
@@ -697,6 +711,7 @@ def main(config_file=None):
         tokenized_train.set_format(type="torch", columns=keep_cols)
         tokenized_eval.set_format(type="torch", columns=keep_cols)
 
+        m_train = ds_alpaca.get("train", [])
         m_test = ds_alpaca["test"]
         m_val = ds_alpaca.get("validation", [])
         data_collator = None  # presharded records are already padded
@@ -914,6 +929,15 @@ def main(config_file=None):
             loftq_config=None,  # And LoftQ
         )
 
+    # The limit on generated tokens comes from the data: the longest output of
+    # any record plus a small margin. No structure of the dataset is cut off,
+    # and a model that does not stop on its own is not left running for long.
+    max_new_tokens = 25 + max(
+        longest_output_tokens(records, tokenizer)
+        for records in (m_train, m_val, m_test)
+    )
+    print("max_new_tokens", max_new_tokens)
+
     if not use_presharded:
         EOS_TOKEN = tokenizer.eos_token  # Must add EOS_TOKEN
         # tokenizer.pad_token_id = tokenizer.eos_token_id
@@ -1039,7 +1063,9 @@ def main(config_file=None):
             config=config,
             records=m_val,
             tokenizer=tokenizer,
-            generate=generate_during_training,
+            generate=partial(
+                generate_during_training, max_new_tokens=max_new_tokens
+            ),
         )
         trainer.add_callback(early_stopping)
     checkpoint = None
@@ -1087,6 +1113,7 @@ def main(config_file=None):
         tokenizer=tokenizer,
         csv_out=config.csv_out,
         config=config,
+        max_new_tokens=max_new_tokens,
     )
     t4 = time.time()
     train_seconds = t2 - t1
