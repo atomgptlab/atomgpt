@@ -1420,27 +1420,31 @@ pass
 
 
 # Torch.compiling makes things slower - rather just leave it as addmm
+# torch.compiler.disable prevents the outer @torch.compile on the MLP forward
+# from tracing into this function, which avoids Inductor dtype mismatches
+# between the float32 LoRA path and bfloat16 base-layer weights.
 COMPILED_LORA_FORWARD = """
 torch_addmm = torch.addmm
 torch_add   = torch.add
-# @torch.compile(fullgraph = False, dynamic = True, options = torch_compile_options)
+@torch.compiler.disable()
 def lora_forward(result, lora_A, lora_B, dropout, x, scaling):
     xA = dropout(x) @ lora_A.weight.t()
     # output = result + scaling * xA @ lora_B.weight.t()
     shape = result.shape
+    result_dtype = result.dtype
     output = torch_addmm(
-        result.view(-1, shape[-1]),
+        result.view(-1, shape[-1]).to(xA.dtype),
         xA.view(-1, xA.shape[-1]),
         lora_B.weight.t(),
         alpha = scaling,
         beta = 1,
-    ).view(shape)
+    ).to(result_dtype).view(shape)
 
     bias = lora_B.bias
     if bias is not None:
         output = torch_add(
         output,
-        bias,
+        bias.to(result_dtype),
         alpha = scaling,
     )
     return output
@@ -1451,24 +1455,25 @@ pass
 COMPILED_LORA_FORWARD_forced_float32 = """
 torch_addmm = torch.addmm
 torch_add   = torch.add
-# @torch.compile(fullgraph = False, dynamic = True, options = torch_compile_options)
+@torch.compiler.disable()
 def lora_forward(result, lora_A, lora_B, dropout, x, scaling):
     xA = dropout(x.to(torch.float16)) @ lora_A.weight.to(torch.float16).t()
     # output = result + scaling * xA @ lora_B.weight.t()
     shape = result.shape
+    result_dtype = result.dtype
     output = torch_addmm(
-        result.view(-1, shape[-1]),
+        result.view(-1, shape[-1]).to(torch.float16),
         xA.view(-1, xA.shape[-1]),
         lora_B.weight.to(torch.float16).t(),
         alpha = scaling,
         beta = 1,
-    ).view(shape)
+    ).to(result_dtype).view(shape)
 
     bias = lora_B.bias
     if bias is not None:
         output = torch_add(
         output,
-        bias.to(torch.float16),
+        bias.to(result_dtype),
         alpha = scaling,
     )
     return output
@@ -1511,10 +1516,13 @@ def patch_lora_forwards(torch_compile_options):
             source = source.replace(old2, replace)
         pass
 
-        # Update function name
+        # Update function name and disable torch.compile tracing so the
+        # outer @torch.compile on the MLP forward does not trace into the
+        # LoRA linear, which mixes float32 LoRA weights with bfloat16 base
+        # weights and causes Inductor dtype mismatches.
         source = source.replace(
             "def forward",
-            "def unsloth_forward",
+            "@torch.compiler.disable()\ndef unsloth_forward",
             1,
         )
 
@@ -1527,9 +1535,7 @@ def patch_lora_forwards(torch_compile_options):
             if "torch.is_autocast_enabled()" not in source:
                 new = (
                     "if not torch.is_autocast_enabled(): "
-                    "result, x = "
-                    "result.to(lora_A.weight.dtype), "
-                    "x.to(lora_A.weight.dtype)"
+                    "x = x.to(lora_A.weight.dtype)"
                 )
                 for replace in replacements:
                     source = source.replace(replace, new)
