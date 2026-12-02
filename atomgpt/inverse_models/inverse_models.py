@@ -1089,8 +1089,23 @@ def main(config_file=None):
         config=config,
     )
     t4 = time.time()
-    print("Time taken:", t2 - t1)
-    print("Eval time taken:", t4 - t3)
+    train_seconds = t2 - t1
+    inference_seconds = t4 - t3
+    print("Time taken:", train_seconds)
+    print("Eval time taken:", inference_seconds)
+
+    timing = {
+        "train_seconds": round(train_seconds, 2),
+        "inference_seconds": round(inference_seconds, 2),
+    }
+    es_state_file = os.path.join(config.output_dir, "early_stopping", "state.json")
+    if os.path.exists(es_state_file):
+        with open(es_state_file) as f:
+            es_state = json.load(f)
+        timing["validation_seconds"] = es_state.get("total_validation_seconds", 0)
+    timing_path = os.path.join(cfg_dir, "timing.json")
+    with open(timing_path, "w") as f:
+        json.dump(timing, f, indent=4)
 
 
 if __name__ == "__main__":

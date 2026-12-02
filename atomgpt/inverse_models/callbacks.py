@@ -13,6 +13,7 @@ import math
 import os
 import random
 import subprocess
+import time
 
 import pandas as pd
 from peft.utils import load_peft_weights, set_peft_model_state_dict
@@ -327,6 +328,7 @@ class CcrmsdEarlyStopping(TrainerCallback):
         if self.checks and step <= self.checks[-1]["step"]:
             return
 
+        t_check_start = time.time()
         csv_out = os.path.join(self.folder, f"step_{step:07d}.csv")
         self.generate(self.records, model, self.tokenizer, csv_out, self.config)
         predictions = pd.read_csv(csv_out)
@@ -341,7 +343,11 @@ class CcrmsdEarlyStopping(TrainerCallback):
             if math.isfinite(value):
                 ccrmsd = value
 
-        result = self.record_check(step, ccrmsd, valid_fraction)
+        t_check_end = time.time()
+        result = self.record_check(
+            step, ccrmsd, valid_fraction,
+            check_seconds=t_check_end - t_check_start,
+        )
         if result == "improved":
             model.save_pretrained(self.best_model_dir)
         self.save_state()
@@ -362,7 +368,8 @@ class CcrmsdEarlyStopping(TrainerCallback):
             print("Early stopping: out of patience, training stops here.")
             control.should_training_stop = True
 
-    def record_check(self, step, ccrmsd, valid_fraction=None):
+    def record_check(self, step, ccrmsd, valid_fraction=None,
+                     check_seconds=None):
         """Update the best score and the patience count after one check.
 
         ccrmsd is None for a check that could not be scored. Such a check is
@@ -384,14 +391,15 @@ class CcrmsdEarlyStopping(TrainerCallback):
             result = "no improvement"
             self.checks_without_improvement += 1
 
-        self.checks.append(
-            {
-                "step": step,
-                "valid_fraction": valid_fraction,
-                "ccrmsd": ccrmsd,
-                "result": result,
-            }
-        )
+        entry = {
+            "step": step,
+            "valid_fraction": valid_fraction,
+            "ccrmsd": ccrmsd,
+            "result": result,
+        }
+        if check_seconds is not None:
+            entry["check_seconds"] = round(check_seconds, 2)
+        self.checks.append(entry)
         return result
 
     def out_of_patience(self):
@@ -399,10 +407,14 @@ class CcrmsdEarlyStopping(TrainerCallback):
         return self.checks_without_improvement >= patience
 
     def save_state(self):
+        total_val_seconds = sum(
+            c.get("check_seconds", 0) for c in self.checks
+        )
         state = {
             "best_ccrmsd": self.best_ccrmsd,
             "best_step": self.best_step,
             "checks_without_improvement": self.checks_without_improvement,
+            "total_validation_seconds": round(total_val_seconds, 2),
             "checks": self.checks,
         }
         with open(self.state_file, "w") as f:
