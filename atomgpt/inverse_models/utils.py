@@ -188,11 +188,22 @@ def gen_atoms_batch(
     max_new_tokens=1024,
     alpaca_prompt="",
     device="cuda",
+    sample=False,
+    return_text=False,
 ):
     """Generate one structure per prompt, running all prompts through the model together.
 
     Returns a list with one Atoms object per prompt, or None where the
     generated text could not be parsed into a structure.
+
+    sample=False (the default) always picks the most likely next token, so
+    the same prompt always gives the same structure. sample=True draws every
+    token at random from the probabilities the model assigns, so the same
+    prompt gives a different structure each time; call torch.manual_seed()
+    beforehand to make the draws repeatable.
+
+    return_text=True also returns the generated texts: the result is then
+    (list of Atoms or None, list of texts).
     """
     texts = [
         # The output slot is left blank: that is what the model fills in.
@@ -207,22 +218,39 @@ def gen_atoms_batch(
         padding=len(texts) > 1,
         padding_side="left",
     ).to(device)
+    if sample:
+        # Draw from the model's probabilities exactly as they are. The three
+        # values below switch off every adjustment: temperature 1.0 leaves
+        # the probabilities unchanged, top_k=0 and top_p=1.0 keep all tokens.
+        # They must be written out, because many models ship their own
+        # defaults (for example temperature 0.6 or top_k 20) that would
+        # otherwise be used silently.
+        how_to_pick = dict(do_sample=True, temperature=1.0, top_k=0, top_p=1.0)
+    else:
+        how_to_pick = dict(do_sample=False)
     outputs = model.generate(
         **inputs,
         max_new_tokens=max_new_tokens,
         use_cache=True,
-        do_sample=False,
+        **how_to_pick,
     )
     responses = tokenizer.batch_decode(outputs, skip_special_tokens=True)
 
     atoms_list = []
+    generated_texts = []
     for response in responses:
         try:
             response = response.split("# Output:")[1].split("</s>")[0].rstrip()
+            generated_texts.append(response)
             atoms_list.append(text2atoms(response))
         except Exception as exp:
             print(exp)
             atoms_list.append(None)
+            if len(generated_texts) < len(atoms_list):
+                # The text has no output section; keep all of it.
+                generated_texts.append(response)
+    if return_text:
+        return atoms_list, generated_texts
     return atoms_list
 
 
