@@ -24,6 +24,13 @@ from peft import PeftModel
 from torch.nn.utils.rnn import pad_sequence
 from transformers.trainer_utils import get_last_checkpoint
 from datasets import load_dataset, load_from_disk
+import datasets
+import traceback
+
+# datasets 3.6 imports torchvision.io.VideoReader when torchvision is installed,
+# and newer torchvision no longer has it. The setting is only used for video
+# data, which is not used here, so tell datasets to leave torchvision alone.
+datasets.config.TORCHVISION_AVAILABLE = False
 from functools import partial
 from jarvis.core.atoms import Atoms
 from jarvis.db.jsonutils import loadjson, dumpjson
@@ -406,7 +413,13 @@ def evaluate(
     csv_out="out.csv",
     config="",
     max_new_tokens=1024,
+    generate_batch=None,
 ):
+    """Generate a structure for every record and write them to csv_out.
+
+    generate_batch(records, model, tokenizer, max_new_tokens) returns one Atoms
+    (or None) per record. None means the text models' gen_atoms_batch.
+    """
     print("Testing\n", len(test_set))
     os.makedirs(os.path.dirname(os.path.abspath(csv_out)), exist_ok=True)
     miss_csv_out = _misses_path(csv_out, config)
@@ -428,20 +441,26 @@ def evaluate(
             # Generate the structures for the whole batch in one go.
             batch_err = None
             try:
-                generated = gen_atoms_batch(
-                    prompts=[i["input"] for i in batch],
-                    # Prompt with each record's own instruction, as in training.
-                    instructions=[
-                        i.get("instruction", config.instruction) for i in batch
-                    ],
-                    tokenizer=tokenizer,
-                    model=model,
-                    max_new_tokens=max_new_tokens,
-                    alpaca_prompt=config.alpaca_prompt,
-                )
+                if generate_batch is None:
+                    generated = gen_atoms_batch(
+                        prompts=[i["input"] for i in batch],
+                        # Prompt with each record's own instruction, as in training.
+                        instructions=[
+                            i.get("instruction", config.instruction) for i in batch
+                        ],
+                        tokenizer=tokenizer,
+                        model=model,
+                        max_new_tokens=max_new_tokens,
+                        alpaca_prompt=config.alpaca_prompt,
+                    )
+                else:
+                    generated = generate_batch(batch, model, tokenizer, max_new_tokens)
             except Exception as e:
                 generated = [None] * len(batch)
                 batch_err = f"gen_atoms:{type(e).__name__}:{e}"
+                # The whole batch is lost. Show where the error came from.
+                print("Generation failed for a batch of", len(batch), "records:")
+                traceback.print_exc()
 
             # Check and write the records of the batch one by one.
             for i, gen_mat in zip(batch, generated):
@@ -1117,6 +1136,12 @@ def main(config_file=None):
         max_new_tokens=max_new_tokens,
     )
     t4 = time.time()
+    write_timing(os.path.join(cfg_dir, "timing.json"), t1, t2, t3, t4, config.output_dir)
+
+
+def write_timing(path, t1, t2, t3, t4, output_dir):
+    """Write timing.json: training from t1 to t2, test-set generation from t3 to t4,
+    and the early-stopping checks found in output_dir."""
     train_seconds = t2 - t1
     inference_seconds = t4 - t3
     print("Time taken:", train_seconds)
@@ -1131,7 +1156,7 @@ def main(config_file=None):
         "inference_stop": date_time(t4),
         "inference_seconds": round(inference_seconds, 2),
     }
-    es_state_file = os.path.join(config.output_dir, "early_stopping", "state.json")
+    es_state_file = os.path.join(output_dir, "early_stopping", "state.json")
     if os.path.exists(es_state_file):
         with open(es_state_file) as f:
             es_state = json.load(f)
@@ -1148,8 +1173,7 @@ def main(config_file=None):
             }
             for check in es_state.get("checks", [])
         ]
-    timing_path = os.path.join(cfg_dir, "timing.json")
-    with open(timing_path, "w") as f:
+    with open(path, "w") as f:
         json.dump(timing, f, indent=4)
 
 

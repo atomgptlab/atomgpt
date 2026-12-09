@@ -111,8 +111,13 @@ def _fast_prepare_inputs_for_generation(
 ):
     past_key_values = kwargs.get("past_key_values", None)
     if past_key_values is not None:
-        # Check for uninitialized DynamicCache
-        if len(past_key_values) == 0:
+        # Check for uninitialized DynamicCache. In older transformers an empty
+        # cache has length 0. Newer ones (4.56 and later) make its layers up
+        # front, so also ask how many tokens it holds.
+        if len(past_key_values) == 0 or (
+            hasattr(past_key_values, "get_seq_length")
+            and past_key_values.get_seq_length() == 0
+        ):
             past_key_values = None
             kwargs["past_key_values"] = None
         else:
@@ -553,12 +558,15 @@ def LlamaAttention_fast_forward(
         if SDPA_HAS_GQA:
             # Needs (batch_size, n_heads, seq_len, head_dim)
             # is_casual and attention_mask must not be both set!
+            # Without xformers/flash-attn, training reaches here with
+            # attention_mask=None, so the causal mask must be applied by SDPA.
+            # Otherwise every token would see the tokens after it.
             A = scaled_dot_product_attention(
                 Q,
                 K,
                 V,
                 attn_mask=attention_mask,
-                is_causal=False,
+                is_causal=attention_mask is None and q_len == kv_seq_len,
                 enable_gqa=n_groups != 1,
             )
             # Go back to (batch_size, seq_len, n_heads, head_dim)
@@ -579,8 +587,13 @@ def LlamaAttention_fast_forward(
             Q, K, V = Q.contiguous(), K.contiguous(), V.contiguous()
             # Needs (batch_size, n_heads, seq_len, head_dim)
             # is_casual and attention_mask must not be both set!
+            # As above: causal when there is no attention mask.
             A = scaled_dot_product_attention(
-                Q, K, V, attn_mask=attention_mask, is_causal=False
+                Q,
+                K,
+                V,
+                attn_mask=attention_mask,
+                is_causal=attention_mask is None and q_len == kv_seq_len,
             )
             # Go back to (batch_size, seq_len, n_heads, head_dim)
             A = A.transpose(1, 2).contiguous()
@@ -913,6 +926,12 @@ def LlamaModel_fast_forward(
 
     if self.gradient_checkpointing and self.training and not use_cache:
         gradient_checkpointing = True
+        # This function checkpoints every layer itself (in the loop below).
+        # In transformers 4.5x each layer can also checkpoint itself, which
+        # would run every layer one more time for nothing. Switch that off.
+        for layer in self.layers:
+            if getattr(layer, "gradient_checkpointing", False):
+                layer.gradient_checkpointing = False
     pass
 
     # Gemma2 has alternating SWA and global attn
@@ -3421,6 +3440,12 @@ class FastLlamaModel:
             m = m.model
         _for_inference(m)
 
+        # Put every layer in evaluation mode, not only the modules above.
+        # In transformers 4.5x a decoder layer that is in training mode with
+        # gradient checkpointing on throws away the key-value cache, and
+        # generation then fails or writes nonsense.
+        model.eval()
+
         # Also disable training for embeddings for NEFTune
         if hasattr(model, "get_input_embeddings"):
             embeddings = model.get_input_embeddings()
@@ -3469,6 +3494,9 @@ class FastLlamaModel:
                     pass
 
         pass
+        # Back to training mode for every layer (see for_inference).
+        model.train()
+
         m = model
         while hasattr(m, "model"):
             _for_training(m)

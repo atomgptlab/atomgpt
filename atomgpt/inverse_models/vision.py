@@ -195,7 +195,11 @@ def unsloth_base_fast_generate(
     # Use hybrid if sliding window seen, otherwise try static
     cache_implementation = getattr(self.config, "cache_implementation", None)
     if getattr(self, "_supports_static_cache", True):
-        if os.environ.get("AtomGPT_DISABLE_STATIC_GENERATION", "0") == "0":
+        # The static cache is off unless AtomGPT_DISABLE_STATIC_GENERATION=0 is set.
+        # transformers keeps a static cache on the model between generate calls,
+        # and with transformers 4.57 the second call then fails
+        # ('StaticLayer' object has no attribute 'max_batch_size').
+        if os.environ.get("AtomGPT_DISABLE_STATIC_GENERATION", "1") == "0":
             cache_implementation = "static"
         else:
             cache_implementation = None
@@ -764,6 +768,12 @@ class FastBaseModel:
             m = m.model
         _for_inference(m)
 
+        # Put every layer in evaluation mode, not only the modules above.
+        # In transformers 4.5x a decoder layer that is in training mode with
+        # gradient checkpointing on throws away the key-value cache, and
+        # generation then fails or writes nonsense.
+        model.eval()
+
         # Also disable training for embeddings for NEFTune
         if hasattr(model, "get_input_embeddings"):
             embeddings = model.get_input_embeddings()
@@ -805,6 +815,9 @@ class FastBaseModel:
                 del m._flag_for_generation
 
         pass
+        # Back to training mode for every layer (see for_inference).
+        model.train()
+
         m = model
         while hasattr(m, "model"):
             _for_training(m)

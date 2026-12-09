@@ -451,9 +451,11 @@ class FastLanguageModel(FastLlamaModel):
             # Fix up bitsandbytes config
             quantization_config = {
                 # Sometimes torch_dtype is not a string!!
-                "bnb_4bit_compute_dtype": model.config.to_dict()[
-                    "torch_dtype"
-                ],
+                # transformers 4.56 and newer call this key "dtype";
+                # older versions call it "torch_dtype".
+                "bnb_4bit_compute_dtype": model.config.to_dict().get(
+                    "dtype", model.config.to_dict().get("torch_dtype")
+                ),
                 "bnb_4bit_quant_type": "nf4",
                 "bnb_4bit_use_double_quant": True,
                 "llm_int8_enable_fp32_cpu_offload": False,
@@ -828,7 +830,13 @@ class FastModel(FastBaseModel):
                 shape_padding=True,
                 cudagraphs=False,
                 debug=False,
-                fullgraph=fullgraph,
+                # Always False here. With fullgraph=True, torch stops the
+                # whole training run with "Dynamo recompile limit exceeded"
+                # once a compiled function has been recompiled more than 8
+                # times (seen with Qwen3-VL and Llama-3.2-Vision after the
+                # first early-stopping check). With fullgraph=False, torch
+                # runs that function uncompiled instead and training goes on.
+                fullgraph=False,
                 import_from_cache=False,
                 disable=False,
                 return_logits=return_logits,
@@ -910,9 +918,11 @@ class FastModel(FastBaseModel):
             # Fix up bitsandbytes config
             quantization_config = {
                 # Sometimes torch_dtype is not a string!!
-                "bnb_4bit_compute_dtype": model.config.to_dict()[
-                    "torch_dtype"
-                ],
+                # transformers 4.56 and newer call this key "dtype";
+                # older versions call it "torch_dtype".
+                "bnb_4bit_compute_dtype": model.config.to_dict().get(
+                    "dtype", model.config.to_dict().get("torch_dtype")
+                ),
                 "bnb_4bit_quant_type": "nf4",
                 "bnb_4bit_use_double_quant": True,
                 "llm_int8_enable_fp32_cpu_offload": False,

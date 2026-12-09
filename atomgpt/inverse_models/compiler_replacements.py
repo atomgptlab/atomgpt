@@ -28,6 +28,7 @@ compiler_replacements[
         attention_mask: Optional[torch.Tensor] = None,
         position_embeddings: Optional[torch.Tensor] = None,
         output_attentions: Optional[bool] = False,
+        **kwargs,  # newer transformers also pass position_ids; it is not used here
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
 
         batch_size, patches, _ = hidden_states.size()

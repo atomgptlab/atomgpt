@@ -89,7 +89,7 @@ def MistralAttention_fast_forward(
     past_key_value = (K, V) if use_cache else None
 
     # Attention module
-    if not HAS_FLASH_ATTENTION and attention_mask is None:
+    if not HAS_FLASH_ATTENTION and HAS_XFORMERS and attention_mask is None:
         # Xformers memory efficient attention
         Q = Q.transpose(1, 2)
         K = K.transpose(1, 2)
@@ -154,8 +154,15 @@ def MistralAttention_fast_forward(
         Q, K, V = Q.contiguous(), K.contiguous(), V.contiguous()
         # Needs (batch_size, n_heads, seq_len, head_dim)
         # is_casual and attention_mask must not be both set!
+        # Without xformers/flash-attn, training reaches here with
+        # attention_mask=None, so the causal mask must be applied by SDPA.
+        # Otherwise every token would see the tokens after it.
         A = scaled_dot_product_attention(
-            Q, K, V, attn_mask=attention_mask, is_causal=False
+            Q,
+            K,
+            V,
+            attn_mask=attention_mask,
+            is_causal=attention_mask is None and q_len == kv_seq_len,
         )
         # Go back to (batch_size, seq_len, n_heads, head_dim)
         A = A.transpose(1, 2).contiguous()
@@ -189,7 +196,9 @@ def MistralForCausalLM_fast_forward(
     **kwargs,
 ) -> Union[Tuple, CausalLMOutputWithPast]:
 
-    if causal_mask is None and past_key_values is None:
+    # The xformers mask can only be made when xformers is installed. Without
+    # it, the attention function applies the causal mask itself.
+    if HAS_XFORMERS and causal_mask is None and past_key_values is None:
         bsz, q_len = input_ids.shape
         sliding_window = getattr(self.config, "sliding_window", None)
         if (

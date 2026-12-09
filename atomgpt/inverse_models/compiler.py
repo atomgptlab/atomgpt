@@ -521,6 +521,32 @@ def create_new_function(
 pass
 
 
+def remove_auto_docstring(source):
+    """Remove every @auto_docstring decorator, with its arguments when it has any.
+
+    Newer transformers write the decorator with arguments, sometimes with
+    parentheses inside them:  @auto_docstring(custom_intro=("...")).
+    Removing only the name would leave the arguments behind as broken code.
+    """
+    name = "@auto_docstring"
+    while name in source:
+        start = source.index(name)
+        end = start + len(name)
+        if source[end : end + 1] == "(":
+            # Walk to the parenthesis that closes the arguments.
+            depth = 0
+            while True:
+                if source[end] == "(":
+                    depth += 1
+                elif source[end] == ")":
+                    depth -= 1
+                end += 1
+                if depth == 0:
+                    break
+        source = source[:start] + source[end:]
+    return source
+
+
 def create_standalone_class(
     module,
     model_location,
@@ -611,7 +637,7 @@ def create_standalone_class(
     source = source + full_class
 
     # Remove @auto_docstring
-    source = source.replace("@auto_docstring", "")
+    source = remove_auto_docstring(source)
 
     # Fix Gemma 3 ignore_index being not set!
     source = source.replace("self.config.ignore_index", "-100")

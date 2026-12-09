@@ -1,4 +1,18 @@
-from atomgpt.inverse_models.vision_utils import AtomGPTVisionDataCollator
+from atomgpt.inverse_models.vision_utils import (
+    AtomGPTVisionDataCollator,
+    IMAGE_TOKENS,
+)
+from atomgpt.inverse_models.inverse_models import evaluate, write_timing
+from atomgpt.inverse_models.callbacks import (
+    CcrmsdEarlyStopping,
+    load_ccrmsd_function,
+)
+from atomgpt.inverse_models.utils import text2atoms as structure_from_text
+from datasets import load_from_disk
+from functools import partial
+from transformers import Trainer, TrainingArguments
+from transformers.trainer_utils import get_last_checkpoint
+import time
 from atomgpt.inverse_models.vision_dataset import (
     generate_dataset,
     generate_dataset_from_csv,
@@ -131,6 +145,33 @@ class TrainingVisionConfig(BaseSettings):
     # test samples every `print_frequency` steps; 0 samples turns it off.
     callback_samples: int = 1
     print_frequency: int = 1
+
+    # Alpaca records with an image (see train_from_alpaca). When this is set,
+    # the data options above are not used: the dataset is a datasets.save_to_disk()
+    # folder with the splits train, validation and test, and the columns
+    # instruction, input, output, id and image.
+    alpaca_dataset_path: Optional[str] = None
+    # The prompt of the text models. The image goes in front of it.
+    alpaca_prompt: str = "### Instruction:\n{}\n### Input:\n{}\n### Output:\n{}"
+    # Split sizes the dataset must have; None: not checked.
+    num_train: Optional[int] = None
+    num_val: Optional[int] = None
+    num_test: Optional[int] = None
+    # The structures generated for the test set; a file name, written next to the config file.
+    csv_out: str = "AI-AtomGen-vision-test.csv"
+    # Number of records generated together.
+    gen_batch_size: int = 8
+    # Continue from the last checkpoint in output_dir instead of starting over.
+    resume_from_checkpoint: bool = False
+    # Early stopping on the validation ccRMSD, as for the text models
+    # (see TrainingPropConfig in inverse_models.py).
+    early_stopping: bool = False
+    early_stopping_patience: int = 3
+    early_stopping_min_delta: float = 0.0
+    early_stopping_strategy: Literal["epoch", "steps"] = "epoch"
+    early_stopping_steps: int = 500
+    early_stopping_num_val: Optional[int] = None
+    early_stopping_min_valid_fraction: float = 0.8
 
 
 def text2atoms(response):
@@ -534,6 +575,225 @@ def train(config):
     # db_inference(d=d)
 
 
+def image_marker(processor):
+    """The text that stands for the image in a prompt. The processor turns it
+    into the model's image tokens."""
+    if processor.image_token == "<|image_pad|>":
+        # Qwen puts its image token between a start and an end token.
+        return "<|vision_start|><|image_pad|><|vision_end|>"
+    return processor.image_token
+
+
+def prompt_text(processor, config, record, output=""):
+    """The alpaca prompt of the text models, with the image in front of it.
+    The output is left blank for generation."""
+    prompt = config.alpaca_prompt.format(record["instruction"], record["input"], output)
+    return image_marker(processor) + "\n" + prompt
+
+
+def to_dtype(pixel_values, dtype):
+    if isinstance(pixel_values, list):  # Pixtral can give one tensor per image
+        return [to_dtype(values, dtype) for values in pixel_values]
+    return pixel_values.to(dtype)
+
+
+class AlpacaImageCollator:
+    """Turns records (instruction, input, output, image) into a training batch.
+
+    The text is the prompt with the answer and the end token. As for the text
+    models, the loss is taken on all of the text; padding and image tokens are
+    left out of it.
+    """
+
+    def __init__(self, processor, config, dtype):
+        self.processor = processor
+        self.config = config
+        self.dtype = dtype
+        vocabulary = processor.tokenizer.get_vocab()
+        image_tokens = set(IMAGE_TOKENS + [processor.image_token])
+        self.image_token_ids = torch.tensor(
+            [vocabulary[token] for token in image_tokens if token in vocabulary]
+        )
+
+    def __call__(self, records):
+        end = self.processor.tokenizer.eos_token
+        texts = [
+            prompt_text(self.processor, self.config, record, record["output"]) + end
+            for record in records
+        ]
+        batch = self.processor(
+            text=texts,
+            images=[[record["image"]] for record in records],
+            padding=True,
+            return_tensors="pt",
+        )
+        labels = batch["input_ids"].clone()
+        labels[batch["attention_mask"] == 0] = -100
+        labels[torch.isin(labels, self.image_token_ids)] = -100
+        batch["labels"] = labels
+        batch["pixel_values"] = to_dtype(batch["pixel_values"], self.dtype)
+        return batch
+
+
+def generate_structures(records, model, processor, max_new_tokens, config):
+    """Generate one structure per record, all records together.
+
+    Returns one Atoms per record, or None where the text is not a structure.
+    """
+    texts = [prompt_text(processor, config, record) for record in records]
+    # Padding on the left, so that every prompt ends where its answer begins.
+    padding_side = processor.tokenizer.padding_side
+    processor.tokenizer.padding_side = "left"
+    inputs = processor(
+        text=texts,
+        images=[[record["image"]] for record in records],
+        padding=True,
+        return_tensors="pt",
+    )
+    processor.tokenizer.padding_side = padding_side
+    inputs.pop("token_type_ids", None)
+    inputs = inputs.to(model.device)
+    inputs["pixel_values"] = to_dtype(
+        inputs["pixel_values"], model.get_input_embeddings().weight.dtype
+    )
+    with torch.no_grad():
+        outputs = model.generate(
+            **inputs, max_new_tokens=max_new_tokens, do_sample=False, use_cache=True
+        )
+    prompt_length = inputs["input_ids"].shape[1]
+    answers = processor.tokenizer.batch_decode(
+        outputs[:, prompt_length:], skip_special_tokens=True
+    )
+    structures = []
+    for answer in answers:
+        try:
+            structures.append(structure_from_text("\n" + answer.strip()))
+        except Exception as error:
+            print(error)
+            structures.append(None)
+    return structures
+
+
+def generate_during_training(records, model, processor, csv_out, config, max_new_tokens):
+    """Write the structures generated for records to csv_out, then carry on training."""
+    FastVisionModel.for_inference(model)
+    evaluate(
+        test_set=records,
+        model=model,
+        tokenizer=processor,
+        csv_out=csv_out,
+        config=config,
+        max_new_tokens=max_new_tokens,
+        generate_batch=partial(generate_structures, config=config),
+    )
+    FastVisionModel.for_training(model)
+
+
+def train_from_alpaca(config, config_dir):
+    """Fine-tune a vision model on alpaca records with an image, then generate
+    structures for the test records.
+
+    Works like the text models' training (inverse_models.py main): the same
+    prompt, early stopping on the validation ccRMSD, the test structures in
+    csv_out and timing.json next to the config file.
+    """
+    t1 = time.time()
+    pprint.pprint(config.dict())
+    os.makedirs(config.output_dir, exist_ok=True)
+    with open(os.path.join(config.output_dir, "config.json"), "w") as f:
+        f.write(json.dumps(config.dict(), indent=4))
+
+    dataset = load_from_disk(config.alpaca_dataset_path)
+    train_set = dataset["train"]
+    validation_records = list(dataset["validation"])
+    test_records = list(dataset["test"])
+    for name, expected, found in (
+        ("num_train", config.num_train, len(train_set)),
+        ("num_val", config.num_val, len(validation_records)),
+        ("num_test", config.num_test, len(test_records)),
+    ):
+        if expected and expected != found:
+            raise ValueError(
+                f"config {name}={expected}, but {config.alpaca_dataset_path} has {found}."
+            )
+    print("num_train", len(train_set))
+    print("num_val", len(validation_records))
+    print("num_test", len(test_records))
+    if config.early_stopping:
+        load_ccrmsd_function()  # fails now, not after training, if atombench is missing
+
+    model, processor = get_model(config=config)
+
+    # The limit on generated tokens comes from the data: the longest output plus a margin.
+    outputs = train_set["output"] + [r["output"] for r in validation_records + test_records]
+    token_ids = processor.tokenizer(outputs, add_special_tokens=False)["input_ids"]
+    max_new_tokens = 25 + max(len(ids) for ids in token_ids)
+    print("max_new_tokens", max_new_tokens)
+
+    FastVisionModel.for_training(model)
+    trainer = Trainer(
+        model=model,
+        train_dataset=train_set,
+        data_collator=AlpacaImageCollator(
+            processor, config, model.get_input_embeddings().weight.dtype
+        ),
+        args=TrainingArguments(
+            output_dir=config.output_dir,
+            per_device_train_batch_size=config.per_device_train_batch_size,
+            gradient_accumulation_steps=config.gradient_accumulation_steps,
+            learning_rate=config.learning_rate,
+            lr_scheduler_type=config.lr_scheduler_type,
+            warmup_steps=config.warmup_steps,
+            weight_decay=config.weight_decay,
+            optim=config.optim,
+            num_train_epochs=config.num_epochs,
+            logging_steps=config.logging_steps,
+            save_strategy=config.save_strategy,
+            save_steps=config.save_steps,
+            seed=config.seed_val,
+            report_to=config.report_to,
+            bf16=is_bf16_supported(),
+            fp16=not is_bf16_supported(),
+            remove_unused_columns=False,  # the collator needs the image column
+        ),
+    )
+    if config.early_stopping:
+        early_stopping = CcrmsdEarlyStopping(
+            config=config,
+            records=validation_records,
+            tokenizer=processor,
+            generate=partial(generate_during_training, max_new_tokens=max_new_tokens),
+        )
+        trainer.add_callback(early_stopping)
+
+    checkpoint = None
+    if config.resume_from_checkpoint:
+        checkpoint = get_last_checkpoint(config.output_dir)
+        print("Resuming from checkpoint:", checkpoint)
+    trainer.train(resume_from_checkpoint=checkpoint)
+    if config.early_stopping:
+        # Training ends some checks after the best one. Go back to the best.
+        early_stopping.load_best_model(trainer.model)
+    if config.model_save_path:
+        trainer.save_model(config.model_save_path)
+    t2 = time.time()
+
+    model = trainer.model
+    FastVisionModel.for_inference(model)
+    t3 = time.time()
+    evaluate(
+        test_set=test_records,
+        model=model,
+        tokenizer=processor,
+        csv_out=os.path.join(config_dir, os.path.basename(config.csv_out)),
+        config=config,
+        max_new_tokens=max_new_tokens,
+        generate_batch=partial(generate_structures, config=config),
+    )
+    t4 = time.time()
+    write_timing(os.path.join(config_dir, "timing.json"), t1, t2, t3, t4, config.output_dir)
+
+
 def run(
     datasets=["dft_2d"],
     id_tag="jid",
@@ -579,7 +839,11 @@ def main(config_file=None):
             config["datasets"] = [args.dataset]
         if args.max_samples is not None:
             config["max_samples"] = int(args.max_samples)
-    train(TrainingVisionConfig(**config))
+    config = TrainingVisionConfig(**config)
+    if config.alpaca_dataset_path:
+        train_from_alpaca(config, os.path.dirname(os.path.abspath(config_file)))
+    else:
+        train(config)
 
 
 if __name__ == "__main__":
