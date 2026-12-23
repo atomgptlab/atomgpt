@@ -635,10 +635,27 @@ class AlpacaImageCollator:
         return batch
 
 
-def generate_structures(records, model, processor, max_new_tokens, config):
+def generate_structures(
+    records,
+    model,
+    processor,
+    max_new_tokens,
+    config,
+    sample=False,
+    return_text=False,
+):
     """Generate one structure per record, all records together.
 
     Returns one Atoms per record, or None where the text is not a structure.
+
+    sample=False (the default) always picks the most likely next token, so
+    the same record always gives the same structure. sample=True draws every
+    token at random from the probabilities the model assigns, as
+    gen_atoms_batch does for the text models; call torch.manual_seed()
+    beforehand to make the draws repeatable.
+
+    return_text=True also returns the generated texts: the result is then
+    (list of Atoms or None, list of texts).
     """
     texts = [prompt_text(processor, config, record) for record in records]
     # Padding on the left, so that every prompt ends where its answer begins.
@@ -656,9 +673,17 @@ def generate_structures(records, model, processor, max_new_tokens, config):
     inputs["pixel_values"] = to_dtype(
         inputs["pixel_values"], model.get_input_embeddings().weight.dtype
     )
+    if sample:
+        # Draw from the model's probabilities exactly as they are: temperature
+        # 1.0 leaves them unchanged, top_k=0 and top_p=1.0 keep all tokens.
+        # They are written out because many models ship their own defaults,
+        # which would otherwise be used silently.
+        how_to_pick = dict(do_sample=True, temperature=1.0, top_k=0, top_p=1.0)
+    else:
+        how_to_pick = dict(do_sample=False)
     with torch.no_grad():
         outputs = model.generate(
-            **inputs, max_new_tokens=max_new_tokens, do_sample=False, use_cache=True
+            **inputs, max_new_tokens=max_new_tokens, use_cache=True, **how_to_pick
         )
     prompt_length = inputs["input_ids"].shape[1]
     answers = processor.tokenizer.batch_decode(
@@ -671,6 +696,8 @@ def generate_structures(records, model, processor, max_new_tokens, config):
         except Exception as error:
             print(error)
             structures.append(None)
+    if return_text:
+        return structures, answers
     return structures
 
 

@@ -1,4 +1,9 @@
-"""Sample many crystal structures per material from a trained text model.
+"""Sample many crystal structures per material from a trained model.
+
+Works for the text models and for the vision models. A run counts as a vision
+run with an image when the records of its dataset have an "image" column
+(the datasets that inverse_vision.train_from_alpaca trains on); the image is
+then given to the model in front of the prompt, as in training.
 
 Training (atomgpt_inverse_train) writes one structure per test material,
 always picking the most likely next token. This script instead draws every
@@ -36,6 +41,7 @@ import random
 import time
 
 import torch
+from datasets import load_from_disk
 from jarvis.db.jsonutils import loadjson
 from jarvis.io.vasp.inputs import Poscar
 from peft import PeftModel
@@ -44,7 +50,6 @@ from atomgpt.inverse_models.inverse_models import (
     TrainingPropConfig,
     _validate_atoms,
     load_alpaca_dataset,
-    longest_output_tokens,
 )
 from atomgpt.inverse_models.loader import FastLanguageModel
 from atomgpt.inverse_models.utils import gen_atoms_batch, text2atoms
@@ -86,7 +91,21 @@ def main():
     )
     args = parser.parse_args()
 
-    config = TrainingPropConfig(**loadjson(args.config_name))
+    settings = loadjson(args.config_name)
+    dataset = load_from_disk(settings["alpaca_dataset_path"])
+    with_image = "image" in dataset["test"].column_names
+    if with_image:
+        # Imported only here, so that a text run does not need what the
+        # vision code needs.
+        from atomgpt.inverse_models.inverse_vision import (
+            TrainingVisionConfig,
+            generate_structures,
+        )
+        from atomgpt.inverse_models.loader import FastVisionModel
+
+        config = TrainingVisionConfig(**settings)
+    else:
+        config = TrainingPropConfig(**settings)
     os.makedirs(args.output_dir, exist_ok=True)
     materials_path = os.path.join(args.output_dir, "materials.jsonl")
     samples_path = os.path.join(args.output_dir, "samples.jsonl")
@@ -97,50 +116,76 @@ def main():
     # The materials: the test records with the requested ids.
     with open(args.ids_file) as f:
         ids = [line.strip() for line in f if line.strip()]
-    m_train, m_val, m_test = load_alpaca_dataset(config.alpaca_dataset_path)
-    test_by_id = {record["id"]: record for record in m_test}
-    records = [test_by_id[i] for i in ids]
+    if with_image:
+        # Only the requested records are read, so only their images are opened.
+        row_of_id = {i: row for row, i in enumerate(dataset["test"]["id"])}
+        records = [dataset["test"][row_of_id[i]] for i in ids]
+        outputs = [
+            output for split in dataset.values() for output in split["output"]
+        ]
+    else:
+        m_train, m_val, m_test = load_alpaca_dataset(config.alpaca_dataset_path)
+        test_by_id = {record["id"]: record for record in m_test}
+        records = [test_by_id[i] for i in ids]
+        outputs = [record["output"] for record in m_train + m_val + m_test]
     print("Materials:", ids)
 
     # The model: the base model plus the weights saved at the end of training.
-    model, tokenizer = FastLanguageModel.from_pretrained(
-        model_name=config.model_name,
-        max_seq_length=config.max_seq_length,
-        dtype=config.dtype,
-        load_in_4bit=config.load_in_4bit,
-        trust_remote_code=config.trust_remote_code,
-    )
-    if hasattr(tokenizer, "tokenizer"):
-        tokenizer = tokenizer.tokenizer
-    model = PeftModel.from_pretrained(model, config.model_save_path)
-    FastLanguageModel.for_inference(model)
+    if with_image:
+        model, processor = FastVisionModel.from_pretrained(
+            config.model_name, load_in_4bit=config.load_in_4bit
+        )
+        tokenizer = processor.tokenizer
+        model = PeftModel.from_pretrained(model, config.model_save_path)
+        FastVisionModel.for_inference(model)
+    else:
+        model, tokenizer = FastLanguageModel.from_pretrained(
+            model_name=config.model_name,
+            max_seq_length=config.max_seq_length,
+            dtype=config.dtype,
+            load_in_4bit=config.load_in_4bit,
+            trust_remote_code=config.trust_remote_code,
+        )
+        if hasattr(tokenizer, "tokenizer"):
+            tokenizer = tokenizer.tokenizer
+        model = PeftModel.from_pretrained(model, config.model_save_path)
+        FastLanguageModel.for_inference(model)
     print("Trained weights loaded from", config.model_save_path)
     print("The model's own generation defaults (overridden when sampling):")
     print(model.generation_config)
 
     # Same limit on generated tokens as in training: the longest output of
     # any record plus a small margin.
-    max_new_tokens = 25 + max(
-        longest_output_tokens(split, tokenizer)
-        for split in (m_train, m_val, m_test)
-    )
+    token_ids = tokenizer(outputs, add_special_tokens=False)["input_ids"]
+    max_new_tokens = 25 + max(len(ids_of_output) for ids_of_output in token_ids)
     print("max_new_tokens", max_new_tokens)
 
     def generate(batch, sample):
         """Generate one text per record; return one row per record."""
-        atoms_list, texts = gen_atoms_batch(
-            prompts=[record["input"] for record in batch],
-            instructions=[
-                record.get("instruction", config.instruction)
-                for record in batch
-            ],
-            model=model,
-            tokenizer=tokenizer,
-            max_new_tokens=max_new_tokens,
-            alpaca_prompt=config.alpaca_prompt,
-            sample=sample,
-            return_text=True,
-        )
+        if with_image:
+            atoms_list, texts = generate_structures(
+                batch,
+                model,
+                processor,
+                max_new_tokens,
+                config,
+                sample=sample,
+                return_text=True,
+            )
+        else:
+            atoms_list, texts = gen_atoms_batch(
+                prompts=[record["input"] for record in batch],
+                instructions=[
+                    record.get("instruction", config.instruction)
+                    for record in batch
+                ],
+                model=model,
+                tokenizer=tokenizer,
+                max_new_tokens=max_new_tokens,
+                alpaca_prompt=config.alpaca_prompt,
+                sample=sample,
+                return_text=True,
+            )
         rows = []
         for record, atoms, text in zip(batch, atoms_list, texts):
             # A structure with a lattice that is not a finite number counts
@@ -280,6 +325,7 @@ def main():
         "model_name": config.model_name,
         "trained_weights": config.model_save_path,
         "dataset": config.alpaca_dataset_path,
+        "image_in_prompt": with_image,
         "sampling": "do_sample=True, temperature=1.0, top_k=0, top_p=1.0",
         "seed": args.seed,
         "num_parsed_wanted": args.num_parsed,
